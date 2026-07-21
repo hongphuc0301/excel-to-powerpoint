@@ -132,9 +132,9 @@ def _grouped_slide_overview(df: pd.DataFrame, rows_per_slide: int) -> pd.DataFra
         slide_number = (group_start // group_size) + 1
         excel_rows = ", ".join(str(row_number + 2) for row_number in range(group_start, group_start + len(group)))
         overview_row: dict[str, object] = {
-            "Slide": slide_number,
-            "Dòng Excel": excel_rows,
-            "Số dòng": len(group),
+                    "Số slide": slide_number,
+                    "Số dòng Excel": excel_rows,
+                    "Số dòng trong nhóm": len(group),
         }
         for position, (_, row) in enumerate(group.iterrows(), start=1):
             for column in df.columns:
@@ -520,8 +520,8 @@ if df is not None:
     template_group_rows_per_slide = 1
     reveal_template_shapes = False
     if template_bytes:
-        st.subheader("Map cột vào text shape")
-        st.caption("Chọn một hoặc nhiều cột Excel sẽ ghi vào từng text shape của Body template slide. Bật chia nhóm để mỗi slide lấy nhiều dòng Excel và map TenCot.1, TenCot.2... vào shape. Shape không map sẽ được xóa, riêng label ngắn như 'VD:' được giữ lại.")
+        st.subheader("Gán cột Excel vào vùng văn bản trên slide mẫu")
+        st.caption("Chọn các cột Excel sẽ hiển thị trong từng vùng văn bản của slide mẫu. Khi gom nhiều dòng trên một slide, dùng TênCột.1, TênCột.2... để lấy giá trị từ dòng tương ứng trong nhóm. Vùng văn bản không được gán sẽ bị xóa, trừ nhãn ngắn như 'VD:'.")
         map_setting_col, font_setting_col = st.columns(2)
         with map_setting_col:
             separator_label = st.selectbox("Cách nối nhiều cột trong cùng shape", options=list(separator_options.keys()), index=0)
@@ -570,33 +570,35 @@ if df is not None:
 
             with mapping_col:
                 template_group_rows_per_slide = st.number_input(
-                    "Số dòng Excel mỗi slide",
+                    "Số dòng dữ liệu Excel trên mỗi slide",
                     min_value=1,
                     max_value=20,
                     value=4,
                     step=1,
-                    help="Tạo cột ảo dạng TenCot.1, TenCot.2... để map dòng 1, dòng 2 trong cùng nhóm vào các text shape.",
+                    help="Mỗi slide lấy liên tiếp số dòng này từ Excel. Ví dụ: chọn 4 thì mỗi slide lấy 4 dòng; TênCột.1, TênCột.2... lần lượt là giá trị ở dòng 1, dòng 2... trong nhóm.",
                 )
+                mapping_source_columns = list(df.columns)
                 column_options: list[str]
                 if template_group_rows_per_slide > 1:
                     column_options = [
                         f"{col}.{row_number}"
                         for row_number in range(1, int(template_group_rows_per_slide) + 1)
-                        for col in df.columns
+                        for col in mapping_source_columns
                     ]
                 else:
-                    column_options = list(df.columns)
+                    column_options = mapping_source_columns
+                st.caption(f"Có {len(mapping_source_columns)} cột Excel × {int(template_group_rows_per_slide)} dòng/slide = {len(column_options)} mục có thể gán.")
                 if template_group_rows_per_slide > 1:
-                    with st.expander("Overview nhóm dòng và cột map", expanded=False):
+                    with st.expander("Xem trước nhóm dòng và cột được gán", expanded=False):
                         grouped_overview = _grouped_slide_overview(df, int(template_group_rows_per_slide))
-                        st.caption("Mỗi slide lấy các dòng Excel liên tiếp. Cột map được xếp theo dòng: tất cả cột .1, sau đó .2...; TenCot.N là giá trị cột của dòng thứ N trong nhóm.")
+                        st.caption("Mỗi slide lấy các dòng Excel liên tiếp. Hậu tố .1, .2, .3... là thứ tự dòng trong cùng một slide, không phải số dòng Excel tuyệt đối.")
                         st.dataframe(_arrow_safe_preview(grouped_overview), width="stretch", hide_index=True)
 
                 # Map cot theo `shape_id` (id on dinh cua python-pptx), khong
                 # dung vi tri (index) trong slide.shapes de tranh map sai
                 # shape khi template bi sua doi thu tu/them/xoa shape sau nay.
                 mapping_mode = st.radio(
-                    "Chế độ map",
+                    "Cách gán cột vào vùng văn bản",
                     options=["Kéo thả cột", "Chọn cột thủ công"],
                     index=0,
                     horizontal=True,
@@ -653,7 +655,7 @@ if df is not None:
                     except ImportError:
                         st.warning("Chưa cài streamlit-sortables. Chạy: pip install streamlit-sortables")
                     else:
-                        st.caption("Chọn shape cần map, sau đó kéo cột giữa hai khung. Mỗi cột chỉ có thể nằm trong một shape.")
+                        st.caption("Chọn vùng văn bản cần cấu hình, sau đó kéo các cột Excel vào vùng đó. Mỗi cột chỉ được gán cho một vùng văn bản.")
                         shape_ids = [int(shape["shape_id"]) for shape in text_shapes]
                         shape_by_id = {int(shape["shape_id"]): shape for shape in text_shapes}
                         template_state_id = abs(hash(template_bytes))
@@ -677,7 +679,7 @@ if df is not None:
                         if st.session_state.get(drag_target_key) not in shape_by_id:
                             st.session_state[drag_target_key] = shape_ids[0]
                         selected_shape_id = st.selectbox(
-                            "Shape đang map",
+                            "Vùng văn bản đang cấu hình",
                             options=shape_ids,
                             format_func=_drag_shape_label,
                             key=drag_target_key,
@@ -696,9 +698,9 @@ if df is not None:
                             for col in columns
                         }
                         unused_columns = [col for col in column_options if col not in used_by_other_shapes and col not in selected_cols]
-                        target_header = f"{_drag_shape_label(selected_shape_id)} ({len(selected_cols)} cột đã map)"
+                        target_header = f"{_drag_shape_label(selected_shape_id)} ({len(selected_cols)} cột đã gán)"
                         drag_containers: list[dict[str, object]] = [
-                            {"header": f"Cột Excel chưa dùng ({len(unused_columns)})", "items": unused_columns},
+                            {"header": f"Cột Excel chưa được gán ({len(unused_columns)})", "items": unused_columns},
                             {"header": target_header, "items": selected_cols},
                         ]
                         drag_style = """
@@ -797,16 +799,16 @@ if df is not None:
                                 {
                                     "Shape": f"Shape {int(shape['index'])}",
                                     "Nội dung mẫu": str(shape.get("text", "")).replace("\n", " / ")[:80] or "(rỗng)",
-                                    "Cột đang map": ", ".join(mapped_columns) if mapped_columns else "Chưa map",
+                                    "Cột Excel được gán": ", ".join(mapped_columns) if mapped_columns else "Chưa gán",
                                 }
                             )
-                        st.caption("Tổng quan mapping kéo-thả")
+                        st.caption("Tổng quan các cột đã gán")
                         st.dataframe(pd.DataFrame(mapping_overview), width="stretch", hide_index=True)
 
                 template_shape_column_map = mapped or None
                 template_shape_font_size_map = font_sizes or None
                 reveal_template_shapes = st.checkbox(
-                    "Hiệu ứng xuất hiện lần lượt các text shape đã map (chỉ dùng khi template có animation).",
+                    "Hiệu ứng xuất hiện lần lượt các vùng văn bản đã gán (chỉ dùng khi slide mẫu có animation).",
                     value=False,
                     disabled=not bool(template_shape_column_map),
                 )
