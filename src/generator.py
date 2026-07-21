@@ -45,10 +45,47 @@ def _set_text_frame_east_asian_font(text_frame) -> None:
 
 @lru_cache(maxsize=None)
 def _thumbnail_font(size: int = 14):
-    for font_path in ("C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"):
+    font_paths = (
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\calibri.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "C:\\Windows\\Fonts\\YuGothR.ttc",
+        "C:\\Windows\\Fonts\\msgothic.ttc",
+    )
+    for font_path in font_paths:
         if Path(font_path).is_file():
             return ImageFont.truetype(font_path, size=size)
     return ImageFont.load_default()
+
+
+@lru_cache(maxsize=None)
+def _thumbnail_cjk_font(size: int = 14):
+    for font_path in ("C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"):
+        if Path(font_path).is_file():
+            return ImageFont.truetype(font_path, size=size)
+    return _thumbnail_font(size)
+
+
+def _is_cjk_character(character: str) -> bool:
+    codepoint = ord(character)
+    return (
+        0x3000 <= codepoint <= 0x30FF
+        or 0x3400 <= codepoint <= 0x4DBF
+        or 0x4E00 <= codepoint <= 0x9FFF
+        or 0xAC00 <= codepoint <= 0xD7AF
+    )
+
+
+def _draw_thumbnail_text(draw, position: tuple[int, int], text: str, fill: tuple[int, int, int], size: int = 14) -> None:
+    x, y = position
+    latin_font = _thumbnail_font(size)
+    cjk_font = _thumbnail_cjk_font(size)
+    for character in text:
+        font = cjk_font if _is_cjk_character(character) else latin_font
+        draw.text((x, y), character, fill=fill, font=font)
+        x += int(draw.textlength(character, font=font))
 
 
 @dataclass(frozen=True)
@@ -914,7 +951,7 @@ def _render_slide_thumbnail(
             text = str(shape.text).strip()
             if text:
                 preview_text = text.replace("\n", " ")[:120]
-                draw.text((x1 + 4, y1 + 4), preview_text, fill=(33, 41, 52), font=_thumbnail_font())
+                _draw_thumbnail_text(draw, (x1 + 4, y1 + 4), preview_text, fill=(33, 41, 52))
 
     output = io.BytesIO()
     image.save(output, format="PNG")

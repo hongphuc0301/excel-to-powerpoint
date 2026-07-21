@@ -319,8 +319,8 @@ except Exception as ex:
 
 df = st.session_state.df
 if df is not None:
-    if df.empty or len(df.columns) < 2:
-        st.warning("Dữ liệu cần ít nhất 1 dòng và 2 cột để tạo PowerPoint.")
+    if df.empty:
+        st.warning("Dữ liệu trống, không thể tạo PowerPoint.")
         st.stop()
 
     with st.expander("Cài đặt trình bày", expanded=False):
@@ -612,7 +612,7 @@ if df is not None:
                     font_size = shape.get("font_size")
                     font_size_label = f"font {font_size}pt" if font_size else "font unknown"
                     label_prefix = "Label" if shape.get("is_label") else "Text"
-                    selected_marker = " [DANG CHON]" if shape_id == st.session_state[shape_selection_key] else ""
+                    selected_marker = " [DANG CHON]" if shape_id == st.session_state.get(shape_selection_key) else ""
                     label = f"{label_prefix} shape id {shape_id} (vi tri {shape_index}, {font_size_label}){selected_marker}: {sample_text or '(rong)'}"
                     default_cols: list[str] = []
                     lower_sample = sample_text.lower()
@@ -674,17 +674,18 @@ if df is not None:
                             return f"Shape {shape_index}: {sample_text or '(rong)'}"
 
                         drag_target_key = f"drag_target_shape_{template_state_id}_{template_body_layout_index}"
-
-                        def _select_drag_shape(shape_id: int) -> None:
-                            st.session_state[drag_target_key] = shape_id
-
+                        if st.session_state.get(drag_target_key) not in shape_by_id:
+                            st.session_state[drag_target_key] = shape_ids[0]
                         selected_shape_id = st.selectbox(
                             "Shape đang map",
                             options=shape_ids,
                             format_func=_drag_shape_label,
-                            index=shape_ids.index(st.session_state.get(drag_target_key, shape_ids[0])),
                             key=drag_target_key,
                         )
+
+                        def _select_drag_shape(shape_id: int) -> None:
+                            st.session_state[drag_target_key] = shape_id
+
                         selected_shape = shape_by_id[selected_shape_id]
                         selected_shape_index = int(selected_shape["index"])
                         selected_cols = mapped.get(selected_shape_id, [])

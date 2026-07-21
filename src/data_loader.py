@@ -9,14 +9,9 @@ import pandas as pd
 import requests
 
 
-MIN_REQUIRED_COLUMNS = 2
-
-
 def validate_dataframe(df: pd.DataFrame, source_name: str = "Du lieu") -> pd.DataFrame:
     if df.empty:
         raise ValueError(f"{source_name} khong co dong du lieu nao.")
-    if len(df.columns) < MIN_REQUIRED_COLUMNS:
-        raise ValueError(f"{source_name} can it nhat {MIN_REQUIRED_COLUMNS} cot de tao slide.")
     duplicate_columns = [col for col in df.columns if list(df.columns).count(col) > 1]
     if duplicate_columns:
         names = ", ".join(dict.fromkeys(str(col) for col in duplicate_columns))
