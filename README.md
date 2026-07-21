@@ -16,21 +16,23 @@ Tool web bang Python giup tu dong tao file .pptx tu du lieu Excel hoac Google Sh
   - Theme preset: Ocean, Forest, Sunset
   - Layout mode: auto, bullets, two_columns, quote
   - Background style: solid, soft_shapes, diagonal_band
-  - Template mode: upload file PPTX mau de sinh slide theo style goc
+  - Template mode: chon thu vien template co san, import template suu tam, upload file PPTX mau
   - Template preview: xem danh sach slide + thumbnail de chon cover/body khong can doan index
-  - Mac dinh dung template [samples/samples.pptx](samples/samples.pptx) neu khong upload template khac
+  - Co the download template de xem thu truoc khi dung
   - Batch export: 1 file ZIP, moi sheet Excel la 1 file .pptx
 
 ## Cai dat
 
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
 ```
 
 ## Chay ung dung
 
 ```bash
-streamlit run src/app.py
+python3 -m streamlit run src/app.py
 ```
 
 Mac dinh app chay tai http://localhost:8501.
@@ -47,7 +49,7 @@ Mac dinh app chay tai http://localhost:8501.
 ## Pro Workflow
 
 1. Chon Theme, Layout mode va Background trong Pro Settings.
-2. Neu muon giong mot bo slide co san, upload file vao Template PPTX.
+2. Chon template co san, import template vao thu vien, hoac upload file vao Template PPTX neu muon dung mau rieng.
 3. Chinh Cover layout index va Body layout index neu can.
 4. Neu file Excel co nhieu sheet, dung nut Generate ZIP from all sheets.
 5. App tu auto map cot cho tung sheet va dong goi thanh 1 file .zip.
@@ -87,5 +89,12 @@ python src/cli.py --excel "samples/input.xlsx" --output "output_like_template.pp
 Batch CLI (all sheets -> zip):
 
 ```bash
-python src/cli.py --excel "samples/input.xlsx" --output "batch_output.zip" --all-sheets --theme Forest --layout-mode two_columns --background-style diagonal_band
+python3 src/cli.py --excel "samples/input.xlsx" --output "batch_output.zip" --all-sheets --theme Forest --layout-mode two_columns --background-style diagonal_band
+```
+
+## Kiem tra nhanh
+
+```bash
+python3 -m unittest discover -s tests
+python3 -m py_compile src/*.py
 ```

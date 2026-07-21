@@ -1,0 +1,13 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.exe
+.pytest_cache/
+.DS_Store
+.streamlit/secrets.toml
+*.pptx
+*.zip
+!samples/*.pptx
+!samples/*.zip

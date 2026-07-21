@@ -15,6 +15,7 @@ try:
         create_pptx_bytes,
         suggest_columns,
     )
+    from src.template_library import create_builtin_template_bytes
 except ImportError:
     import data_loader as _data_loader
     from generator import (
@@ -25,6 +26,7 @@ except ImportError:
         create_pptx_bytes,
         suggest_columns,
     )
+    from template_library import create_builtin_template_bytes
 
 
 read_excel_bytes = _data_loader.read_excel_bytes
@@ -69,6 +71,7 @@ def parse_args() -> argparse.Namespace:
         help="Background style for slides",
     )
     parser.add_argument("--template", default=None, help="Path to template PPTX file")
+    parser.add_argument("--builtin-template", default="modern_blue", help="Builtin template key, or none")
     parser.add_argument("--template-cover-layout-index", type=int, default=0, help="Cover template slide index")
     parser.add_argument("--template-body-layout-index", type=int, default=1, help="Body template slide index")
     parser.add_argument("--max-slides", type=int, default=0, help="Max data slides (0 = all)")
@@ -80,14 +83,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _resolve_template_bytes(template_arg: str | None) -> bytes | None:
+def _resolve_template_bytes(template_arg: str | None, builtin_template: str | None = "modern_blue") -> bytes | None:
     if template_arg:
         p = Path(template_arg)
         return p.read_bytes() if p.exists() else None
-
-    default_template = Path(__file__).resolve().parents[1] / "samples" / "template.pptx"
-    if default_template.exists():
-        return default_template.read_bytes()
+    if builtin_template and builtin_template != "none":
+        return create_builtin_template_bytes(builtin_template)
     return None
 
 
@@ -96,7 +97,7 @@ def _batch_export_zip(file_bytes: bytes, output_path: Path, args: argparse.Names
     if not sheet_map:
         raise ValueError("Khong co sheet nao co du lieu de export")
 
-    template_bytes = _resolve_template_bytes(args.template)
+    template_bytes = _resolve_template_bytes(args.template, args.builtin_template)
 
     with zipfile.ZipFile(output_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for sheet_name, sheet_df in sheet_map.items():
@@ -157,7 +158,7 @@ def main() -> None:
         theme_name=args.theme,
         layout_mode=args.layout_mode,
         background_style=args.background_style,
-        template_pptx_bytes=_resolve_template_bytes(args.template),
+        template_pptx_bytes=_resolve_template_bytes(args.template, args.builtin_template),
         template_cover_layout_index=args.template_cover_layout_index,
         template_body_layout_index=args.template_body_layout_index,
         max_slides=(None if args.max_slides <= 0 else args.max_slides),

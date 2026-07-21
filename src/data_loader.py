@@ -9,6 +9,21 @@ import pandas as pd
 import requests
 
 
+MIN_REQUIRED_COLUMNS = 2
+
+
+def validate_dataframe(df: pd.DataFrame, source_name: str = "Du lieu") -> pd.DataFrame:
+    if df.empty:
+        raise ValueError(f"{source_name} khong co dong du lieu nao.")
+    if len(df.columns) < MIN_REQUIRED_COLUMNS:
+        raise ValueError(f"{source_name} can it nhat {MIN_REQUIRED_COLUMNS} cot de tao slide.")
+    duplicate_columns = [col for col in df.columns if list(df.columns).count(col) > 1]
+    if duplicate_columns:
+        names = ", ".join(dict.fromkeys(str(col) for col in duplicate_columns))
+        raise ValueError(f"{source_name} co cot trung ten: {names}.")
+    return df
+
+
 def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """Clean empty rows/cols and normalize column names."""
     cleaned = df.copy()
@@ -21,7 +36,7 @@ def read_excel_bytes(file_bytes: bytes, sheet_name: Optional[str] = None) -> pd.
     """Read dataframe from Excel bytes."""
     with io.BytesIO(file_bytes) as buffer:
         df = pd.read_excel(buffer, sheet_name=sheet_name, engine="openpyxl")
-    return normalize_dataframe(df)
+    return validate_dataframe(normalize_dataframe(df), f"Sheet {sheet_name or 'mac dinh'}")
 
 
 def list_excel_sheets(file_bytes: bytes) -> list[str]:
@@ -39,7 +54,7 @@ def read_excel_all_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
         for sheet in excel_file.sheet_names:
             df = pd.read_excel(excel_file, sheet_name=sheet, engine="openpyxl")
             normalized = normalize_dataframe(df)
-            if not normalized.empty:
+            if not normalized.empty and len(normalized.columns) >= MIN_REQUIRED_COLUMNS:
                 result[sheet] = normalized
     return result
 
@@ -89,4 +104,4 @@ def read_google_sheet(sheet_url_or_id: str) -> pd.DataFrame:
         )
 
     df = pd.read_csv(io.StringIO(response.text))
-    return normalize_dataframe(df)
+    return validate_dataframe(normalize_dataframe(df), "Google Sheets")

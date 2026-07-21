@@ -4,18 +4,51 @@ import io
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_AUTO_SHAPE_TYPE
+from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+EAST_ASIAN_FONT = "Yu Gothic"
+
+
+def _set_run_east_asian_font(run) -> None:
+    run_properties = run._r.get_or_add_rPr()
+    east_asian = run_properties.find(qn("a:ea"))
+    if east_asian is None:
+        east_asian = OxmlElement("a:ea")
+        run_properties.append(east_asian)
+    east_asian.set("typeface", EAST_ASIAN_FONT)
+
+
+def _set_paragraph_font(paragraph, font_name: str) -> None:
+    for run in paragraph.runs:
+        run.font.name = font_name
+        _set_run_east_asian_font(run)
+
+
+def _set_text_frame_east_asian_font(text_frame) -> None:
+    for paragraph in text_frame.paragraphs:
+        for run in paragraph.runs:
+            _set_run_east_asian_font(run)
+
+
+@lru_cache(maxsize=None)
+def _thumbnail_font(size: int = 14):
+    for font_path in ("C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"):
+        if Path(font_path).is_file():
+            return ImageFont.truetype(font_path, size=size)
+    return ImageFont.load_default()
 
 
 @dataclass(frozen=True)
@@ -73,10 +106,14 @@ class DeckOptions:
     template_pptx_bytes: bytes | None = None
     template_cover_layout_index: int = 0
     template_body_layout_index: int = 1
+    # Keys are the target shape's stable `shape.shape_id` (from python-pptx),
+    # not its positional index in `slide.shapes`. This keeps the mapping valid
+    # even if shapes are reordered/added/removed in the source template later.
     template_shape_column_map: dict[int, str | list[str]] | None = None
     template_shape_value_separator: str = "\n"
     template_shape_font_size_map: dict[int, float] | None = None
     template_text_font_name: str | None = "Arial"
+    template_group_rows_per_slide: int = 1
     auto_advance_seconds: float | None = None
     reveal_template_shapes: bool = False
     logo_image_bytes: bytes | None = None
@@ -93,6 +130,33 @@ def _safe_value(value: object) -> str:
     return text
 
 
+def _split_cell_value(value: object) -> list[str]:
+    text = _safe_value(value)
+    if not text:
+        return []
+
+    for separator in ["\r\n", "\n", ";", "、", "，", ",", "|"]:
+        if separator in text:
+            return [part.strip() for part in text.split(separator) if part.strip()]
+
+    return [text]
+
+
+def _safe_column_value(row: pd.Series, column: str) -> str:
+    if column in row.index:
+        return _safe_value(row.get(column, ""))
+
+    base_column, dot, part_number = column.rpartition(".")
+    if not dot or not base_column or not part_number.isdigit() or base_column not in row.index:
+        return ""
+
+    parts = _split_cell_value(row.get(base_column, ""))
+    part_index = int(part_number) - 1
+    if part_index < 0 or part_index >= len(parts):
+        return ""
+    return parts[part_index]
+
+
 def _build_bullets(row: pd.Series, content_columns: Iterable[str]) -> list[str]:
     bullets: list[str] = []
     for col in content_columns:
@@ -107,13 +171,48 @@ def _build_shape_values(
     shape_column_map: dict[int, str | list[str]],
     separator: str,
 ) -> dict[int, str]:
+    """Build shape text values. Keys of `shape_column_map` are stable
+    `shape.shape_id` values (see DeckOptions.template_shape_column_map), not
+    positional indices, so the result dict is also keyed by shape_id."""
     values: dict[int, str] = {}
-    for shape_index, columns in shape_column_map.items():
+    for shape_id, columns in shape_column_map.items():
         selected_columns = [columns] if isinstance(columns, str) else list(columns)
-        parts = [_safe_value(row.get(column, "")) for column in selected_columns if column in row.index]
+        parts = [_safe_column_value(row, column) for column in selected_columns]
         parts = [part for part in parts if part]
-        values[shape_index] = separator.join(parts)
+        values[shape_id] = separator.join(parts)
     return values
+
+
+def _build_group_shape_values(
+    rows: pd.DataFrame,
+    shape_column_map: dict[int, str | list[str]],
+    separator: str,
+) -> dict[int, str]:
+    """Same as `_build_shape_values` but for grouped rows; keys are shape_id."""
+    values: dict[int, str] = {}
+    for shape_id, columns in shape_column_map.items():
+        selected_columns = [columns] if isinstance(columns, str) else list(columns)
+        parts = [_safe_group_column_value(rows, column) for column in selected_columns]
+        parts = [part for part in parts if part]
+        values[shape_id] = separator.join(parts)
+    return values
+
+
+def _safe_group_column_value(rows: pd.DataFrame, column: str) -> str:
+    if rows.empty:
+        return ""
+
+    base_column, dot, row_number = column.rpartition(".")
+    if dot and base_column and row_number.isdigit() and base_column in rows.columns:
+        row_index = int(row_number) - 1
+        if 0 <= row_index < len(rows):
+            return _safe_value(rows.iloc[row_index].get(base_column, ""))
+        return ""
+
+    if column in rows.columns:
+        return _safe_value(rows.iloc[0].get(column, ""))
+
+    return ""
 
 
 def available_theme_names() -> list[str]:
@@ -230,7 +329,7 @@ def _add_title(slide, title: str, theme: DeckTheme) -> None:
     tf.clear()
     p = tf.paragraphs[0]
     p.text = title
-    p.font.name = theme.title_font
+    _set_paragraph_font(p, theme.title_font)
     p.font.bold = True
     p.font.size = Pt(36)
     p.font.color.rgb = _rgb(theme.title_rgb)
@@ -244,7 +343,7 @@ def _add_subtitle(slide, subtitle: str, theme: DeckTheme) -> None:
     tf.clear()
     p = tf.paragraphs[0]
     p.text = subtitle
-    p.font.name = theme.body_font
+    _set_paragraph_font(p, theme.body_font)
     p.font.bold = True
     p.font.size = Pt(20)
     p.font.color.rgb = _rgb(theme.body_rgb)
@@ -256,7 +355,7 @@ def _add_footer(slide, deck_title: str, index: int, total: int, theme: DeckTheme
     tf.clear()
     p = tf.paragraphs[0]
     p.text = f"{deck_title}    |    {index}/{total}"
-    p.font.name = theme.body_font
+    _set_paragraph_font(p, theme.body_font)
     p.font.size = Pt(10)
     p.font.color.rgb = _rgb(theme.body_rgb)
 
@@ -290,7 +389,7 @@ def _add_bullet_layout(slide, bullets: list[str], theme: DeckTheme) -> None:
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
         p.text = bullet
         p.level = 0
-        p.font.name = theme.body_font
+        _set_paragraph_font(p, theme.body_font)
         p.font.size = Pt(20)
         p.font.color.rgb = _rgb(theme.body_rgb)
 
@@ -315,7 +414,7 @@ def _add_two_columns_layout(slide, bullets: list[str], theme: DeckTheme) -> None
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
             p.text = bullet
             p.level = 0
-            p.font.name = theme.body_font
+            _set_paragraph_font(p, theme.body_font)
             p.font.size = Pt(18)
             p.font.color.rgb = _rgb(theme.body_rgb)
 
@@ -332,7 +431,7 @@ def _add_quote_layout(slide, bullets: list[str], theme: DeckTheme) -> None:
     quote_tf.clear()
     p = quote_tf.paragraphs[0]
     p.text = f'"{quote}"'
-    p.font.name = theme.title_font
+    _set_paragraph_font(p, theme.title_font)
     p.font.size = Pt(30)
     p.font.bold = True
     p.font.color.rgb = _rgb(theme.title_rgb)
@@ -344,7 +443,7 @@ def _add_quote_layout(slide, bullets: list[str], theme: DeckTheme) -> None:
         for i, item in enumerate(rest[:3]):
             rp = details_tf.paragraphs[0] if i == 0 else details_tf.add_paragraph()
             rp.text = item
-            rp.font.name = theme.body_font
+            _set_paragraph_font(rp, theme.body_font)
             rp.font.size = Pt(16)
             rp.font.color.rgb = _rgb(theme.body_rgb)
 
@@ -452,18 +551,22 @@ def _slide_has_timing(slide) -> bool:
     return any(child.tag.endswith("}timing") for child in slide._element)
 
 
-def _add_reveal_animations(slide, shape_indices: list[int]) -> None:
+def _add_reveal_animations(slide, shape_ids_to_reveal: list[int]) -> None:
+    """Add click-to-reveal animations for the given shapes.
+
+    `shape_ids_to_reveal` holds `shape.shape_id` values (stable identity),
+    not positional indices, matching the keys used by `shape_values`.
+    """
     slide_element = slide._element
     for child in list(slide_element):
         if child.tag.endswith("}timing"):
             slide_element.remove(child)
 
+    wanted_ids = set(shape_ids_to_reveal)
     shape_ids: list[str] = []
-    for shape_index in shape_indices:
-        if 0 <= shape_index < len(slide.shapes):
-            shape = slide.shapes[shape_index]
-            if hasattr(shape, "text_frame"):
-                shape_ids.append(str(shape.shape_id))
+    for shape in slide.shapes:
+        if int(shape.shape_id) in wanted_ids and hasattr(shape, "text_frame"):
+            shape_ids.append(str(shape.shape_id))
 
     if not shape_ids:
         return
@@ -590,6 +693,7 @@ def _add_logo_to_slide(slide, slide_width, slide_height, logo_image_bytes: bytes
 def _populate_template_cover(slide, deck_title: str) -> None:
     if slide.shapes.title is not None:
         slide.shapes.title.text = deck_title
+        _set_text_frame_east_asian_font(slide.shapes.title.text_frame)
         return
 
     shapes = _template_text_shapes(slide)
@@ -618,8 +722,9 @@ def _replace_shape_text(
             for run in paragraph.runs:
                 run.font.size = Pt(font_size_points)
         if font_name:
-            for run in paragraph.runs:
-                run.font.name = font_name
+            _set_paragraph_font(paragraph, font_name)
+        else:
+            _set_text_frame_east_asian_font(tf)
         return
 
     for run in paragraph.runs:
@@ -631,6 +736,7 @@ def _replace_shape_text(
             run.font.size = Pt(font_size_points)
         if font_name:
             run.font.name = font_name
+        _set_run_east_asian_font(run)
 
 
 def _first_run_properties(shape):
@@ -687,15 +793,20 @@ def _populate_template_body(
 ) -> None:
     if slide.shapes.title is not None:
         slide.shapes.title.text = title
+        _set_text_frame_east_asian_font(slide.shapes.title.text_frame)
 
     if shape_values is not None:
-        mapped_indices = set(shape_values.keys())
-        for index, shape in enumerate(slide.shapes):
+        # `shape_values` / `font_size_map` are keyed by the shape's stable
+        # `shape_id`, not its positional index, so the mapping survives
+        # template edits that reorder/insert/remove shapes.
+        mapped_ids = set(shape_values.keys())
+        for shape in slide.shapes:
             if not hasattr(shape, "text_frame"):
                 continue
-            if index in shape_values:
-                _replace_shape_text(shape, shape_values[index], (font_size_map or {}).get(index), font_name)
-            elif index not in mapped_indices and not _is_template_label_shape(shape):
+            shape_id = int(shape.shape_id)
+            if shape_id in shape_values:
+                _replace_shape_text(shape, shape_values[shape_id], (font_size_map or {}).get(shape_id), font_name)
+            elif shape_id not in mapped_ids and not _is_template_label_shape(shape):
                 _replace_shape_text(shape, "")
         return
 
@@ -750,6 +861,7 @@ def _render_slide_thumbnail(
     height: int = 202,
     mark_text_shapes: bool = True,
     draw_text: bool = False,
+    highlight_index: int | None = None,
 ) -> bytes:
     image = Image.new("RGB", (width, height), (246, 248, 252))
     draw = ImageDraw.Draw(image)
@@ -769,18 +881,30 @@ def _render_slide_thumbnail(
         if x2 <= x1 + 1 or y2 <= y1 + 1:
             continue
 
-        fill = (216, 228, 245)
-        outline = (121, 146, 186)
-        width_px = 1
-        if getattr(shape, "is_placeholder", False):
-            fill = (233, 240, 249)
-            outline = (88, 115, 157)
-        if mark_text_shapes and hasattr(shape, "text_frame"):
-            outline = (220, 76, 70)
-            width_px = 2
+        is_highlighted = highlight_index is not None and shape_index == highlight_index
+
+        if highlight_index is not None and not is_highlighted:
+            fill = (234, 236, 240)
+            outline = (206, 210, 217)
+            width_px = 1
+        else:
+            fill = (216, 228, 245)
+            outline = (121, 146, 186)
+            width_px = 1
+            if getattr(shape, "is_placeholder", False):
+                fill = (233, 240, 249)
+                outline = (88, 115, 157)
+            if mark_text_shapes and hasattr(shape, "text_frame"):
+                outline = (220, 76, 70)
+                width_px = 2
+
+        if is_highlighted:
+            fill = (255, 214, 140)
+            outline = (214, 90, 30)
+            width_px = 3
 
         draw.rectangle((x1, y1, x2, y2), fill=fill, outline=outline, width=width_px)
-        if mark_text_shapes and hasattr(shape, "text_frame"):
+        if mark_text_shapes and hasattr(shape, "text_frame") and highlight_index is None:
             badge_text = str(shape_index)
             badge_w = max(14, 7 * len(badge_text) + 6)
             badge_h = 14
@@ -790,7 +914,7 @@ def _render_slide_thumbnail(
             text = str(shape.text).strip()
             if text:
                 preview_text = text.replace("\n", " ")[:120]
-                draw.text((x1 + 4, y1 + 4), preview_text, fill=(33, 41, 52))
+                draw.text((x1 + 4, y1 + 4), preview_text, fill=(33, 41, 52), font=_thumbnail_font())
 
     output = io.BytesIO()
     image.save(output, format="PNG")
@@ -835,6 +959,11 @@ def preview_template_text_shapes(template_pptx_bytes: bytes, slide_index: int) -
         shapes.append(
             {
                 "index": index,
+                # `shape_id` is the stable identity python-pptx assigns per
+                # shape (persists through reordering); used as the mapping
+                # key so the column<->shape link stays explicit and does not
+                # silently drift if the template's shape order changes.
+                "shape_id": int(shape.shape_id),
                 "name": getattr(shape, "name", f"Shape {index}"),
                 "text": text,
                 "is_label": _is_template_label_shape(shape),
@@ -842,11 +971,71 @@ def preview_template_text_shapes(template_pptx_bytes: bytes, slide_index: int) -
                 "top": int(getattr(shape, "top", 0)),
                 "width": int(getattr(shape, "width", 0)),
                 "height": int(getattr(shape, "height", 0)),
+                "slide_width": int(presentation.slide_width),
+                "slide_height": int(presentation.slide_height),
                 "font_size": _first_font_size_points(shape),
+
             }
         )
 
     return shapes
+
+
+def preview_template_slide_detail(
+    template_pptx_bytes: bytes,
+    slide_index: int,
+    width: int = 640,
+    height: int = 360,
+) -> bytes:
+    """Render one template slide with shape index badges, for side-by-side mapping UI."""
+    presentation = Presentation(io.BytesIO(template_pptx_bytes))
+    if not presentation.slides:
+        return b""
+
+    slide_width = int(presentation.slide_width)
+    slide_height = int(presentation.slide_height)
+    safe_index = min(max(slide_index, 0), len(presentation.slides) - 1)
+    slide = presentation.slides[safe_index]
+
+    return _render_slide_thumbnail(
+        slide,
+        slide_width,
+        slide_height,
+        width=width,
+        height=height,
+        mark_text_shapes=True,
+        draw_text=False,
+    )
+
+
+def preview_template_shape_highlight(
+    template_pptx_bytes: bytes,
+    slide_index: int,
+    shape_index: int,
+    width: int = 220,
+    height: int = 124,
+) -> bytes:
+    """Render a slide thumbnail highlighting a single shape, so a specific
+    shape's position can be shown right next to its column-mapping control."""
+    presentation = Presentation(io.BytesIO(template_pptx_bytes))
+    if not presentation.slides:
+        return b""
+
+    slide_width = int(presentation.slide_width)
+    slide_height = int(presentation.slide_height)
+    safe_slide_index = min(max(slide_index, 0), len(presentation.slides) - 1)
+    slide = presentation.slides[safe_slide_index]
+
+    return _render_slide_thumbnail(
+        slide,
+        slide_width,
+        slide_height,
+        width=width,
+        height=height,
+        mark_text_shapes=True,
+        draw_text=False,
+        highlight_index=shape_index,
+    )
 
 
 def render_pptx_slide_previews(pptx_bytes: bytes, max_items: int = 120) -> list[bytes]:
@@ -891,7 +1080,9 @@ def create_pptx_bytes(df: pd.DataFrame, options: DeckOptions) -> bytes:
     if options.max_slides is not None and options.max_slides > 0:
         working_df = df.head(options.max_slides)
 
-    total_slides = len(working_df) + 1
+    rows_per_slide = max(1, int(options.template_group_rows_per_slide or 1)) if options.template_pptx_bytes else 1
+    slide_groups = [working_df.iloc[start : start + rows_per_slide] for start in range(0, len(working_df), rows_per_slide)]
+    total_slides = len(slide_groups) + 1 if options.template_pptx_bytes else len(working_df) + 1
 
     if options.template_pptx_bytes:
         cover_slide_index = min(max(options.template_cover_layout_index, 0), original_slide_count - 1)
@@ -910,12 +1101,17 @@ def create_pptx_bytes(df: pd.DataFrame, options: DeckOptions) -> bytes:
         cover_tf.clear()
         cp = cover_tf.paragraphs[0]
         cp.text = "Data-driven slides generated automatically"
-        cp.font.name = theme.body_font
+        _set_paragraph_font(cp, theme.body_font)
         cp.font.size = Pt(28)
         cp.font.color.rgb = _rgb(theme.body_rgb)
         _add_footer(cover, options.deck_title, 1, total_slides, theme)
 
-    for index, (_, row) in enumerate(working_df.iterrows(), start=2):
+    if options.template_pptx_bytes:
+        row_iterable = [(index, group.iloc[0], group) for index, group in enumerate(slide_groups, start=2)]
+    else:
+        row_iterable = [(index, row, None) for index, (_, row) in enumerate(working_df.iterrows(), start=2)]
+
+    for index, row, row_group in row_iterable:
         title = _safe_value(row.get(options.slide_title_column, ""))
         if not title:
             title = "Untitled"
@@ -932,11 +1128,18 @@ def create_pptx_bytes(df: pd.DataFrame, options: DeckOptions) -> bytes:
             body_source = presentation.slides[body_slide_index]
             shape_values = None
             if options.template_shape_column_map:
-                shape_values = _build_shape_values(
-                    row,
-                    options.template_shape_column_map,
-                    options.template_shape_value_separator,
-                )
+                if row_group is not None and rows_per_slide > 1:
+                    shape_values = _build_group_shape_values(
+                        row_group,
+                        options.template_shape_column_map,
+                        options.template_shape_value_separator,
+                    )
+                else:
+                    shape_values = _build_shape_values(
+                        row,
+                        options.template_shape_column_map,
+                        options.template_shape_value_separator,
+                    )
 
             slide = _clone_slide_from_template(presentation, body_source)
             _populate_template_body(
