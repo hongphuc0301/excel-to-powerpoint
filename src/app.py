@@ -88,9 +88,11 @@ def _sanitize_output_name(value: str, fallback: str) -> str:
 def _sanitize_template_file_name(value: str) -> str:
     cleaned = re.sub(r"[^\w\-. ]+", "_", (value or "").strip())
     cleaned = cleaned.replace(" ", "_")
+    if not cleaned:
+        cleaned = "template"
     if not cleaned.lower().endswith(".pptx"):
         cleaned = f"{cleaned}.pptx"
-    return cleaned or "template.pptx"
+    return cleaned
 
 
 def _list_user_templates() -> list[Path]:
@@ -100,10 +102,22 @@ def _list_user_templates() -> list[Path]:
 
 
 def _save_user_template(file_name: str, file_bytes: bytes) -> Path:
+    _validate_template_bytes(file_bytes)
     USER_TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
     target = USER_TEMPLATE_DIR / _sanitize_template_file_name(file_name)
     target.write_bytes(file_bytes)
     return target
+
+
+def _validate_template_bytes(file_bytes: bytes) -> None:
+    if not file_bytes or not zipfile.is_zipfile(io.BytesIO(file_bytes)):
+        raise ValueError("File template không phải PPTX hợp lệ.")
+    try:
+        from pptx import Presentation
+
+        Presentation(io.BytesIO(file_bytes))
+    except Exception as ex:
+        raise ValueError(f"Không thể đọc template PPTX: {ex}") from ex
 
 
 def _make_deck_options(**kwargs) -> DeckOptions:
@@ -191,6 +205,10 @@ def _shape_at_preview_coordinates(
     return min(matches, key=lambda shape: int(shape["width"]) * int(shape["height"]))
 
 
+SHAPE_PICKER_WIDTH = 400
+SHAPE_PICKER_HEIGHT = 225
+
+
 @st.cache_data(show_spinner=False)
 def _cached_shape_highlight(template_pptx_bytes: bytes, slide_index: int, shape_index: int) -> bytes:
     return preview_template_shape_highlight(template_pptx_bytes, slide_index, shape_index)
@@ -244,6 +262,7 @@ def _batch_export_zip(
         raise ValueError("Không có sheet nào có dữ liệu để export.")
 
     zip_buffer = io.BytesIO()
+    used_names: set[str] = set()
     with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for sheet_name, df in sheet_map.items():
             title_col, content_cols, subtitle_col = suggest_columns(df)
@@ -275,7 +294,13 @@ def _batch_export_zip(
             )
             pptx_data = create_pptx_bytes(df, options)
             safe_sheet = _sanitize_output_name(sheet_name, "sheet")
-            zf.writestr(f"{safe_sheet}.pptx", pptx_data)
+            output_file = f"{safe_sheet}.pptx"
+            suffix = 2
+            while output_file.lower() in used_names:
+                output_file = f"{safe_sheet}_{suffix}.pptx"
+                suffix += 1
+            used_names.add(output_file.lower())
+            zf.writestr(output_file, pptx_data)
 
     return zip_buffer.getvalue()
 
@@ -301,6 +326,15 @@ if "generated_pptx" not in st.session_state:
     st.session_state.generated_pptx = None
 if "slideshow_index" not in st.session_state:
     st.session_state.slideshow_index = 0
+if "data_source" not in st.session_state:
+    st.session_state.data_source = source
+elif st.session_state.data_source != source:
+    st.session_state.data_source = source
+    st.session_state.df = None
+    st.session_state.excel_bytes = None
+    st.session_state.excel_sheets = []
+    st.session_state.generated_pptx = None
+    st.session_state.slideshow_index = 0
 
 try:
     if source == "Excel":
@@ -309,6 +343,10 @@ try:
             st.session_state.df = df
             st.session_state.excel_bytes = excel_bytes
             st.session_state.excel_sheets = excel_sheets
+        elif st.session_state.data_source == "Excel":
+            st.session_state.df = None
+            st.session_state.excel_bytes = None
+            st.session_state.excel_sheets = []
     else:
         df = load_df_from_google_sheets()
         if df is not None:
@@ -374,8 +412,11 @@ if df is not None:
         import_file = st.file_uploader("Import PPTX", type=["pptx"], key="import_template_file")
         import_name = st.text_input("Tên template lưu vào thư viện", value=(import_file.name if import_file else ""))
         if st.button("Lưu template vào thư viện", disabled=not import_file):
-            saved_path = _save_user_template(import_name or import_file.name, import_file.getvalue())
-            st.success(f"Đã lưu: {saved_path.name}")
+            try:
+                saved_path = _save_user_template(import_name or import_file.name, import_file.getvalue())
+                st.success(f"Đã lưu: {saved_path.name}")
+            except ValueError as ex:
+                st.error(str(ex))
 
     user_templates = _list_user_templates()
     template_sources = ["Upload PPTX"]
@@ -416,7 +457,13 @@ if df is not None:
         st.caption(f"Đang dùng template trong thư viện: {selected_path.name}")
     elif template_mode == "Upload PPTX":
         template_file = st.file_uploader("Template PPTX", type=["pptx"])
-        template_bytes = template_file.getvalue() if template_file else None
+        if template_file:
+            try:
+                candidate_template_bytes = template_file.getvalue()
+                _validate_template_bytes(candidate_template_bytes)
+                template_bytes = candidate_template_bytes
+            except ValueError as ex:
+                st.error(str(ex))
         template_download_name = template_file.name if template_file else None
         st.caption("Đang dùng template đã upload." if template_bytes else "Chưa upload template, sẽ dùng style generator nội bộ.")
     else:
@@ -549,8 +596,10 @@ if df is not None:
                         st.warning("Chưa cài streamlit-image-coordinates. Chạy: pip install -r requirements.txt")
                         st.image(slide_detail_bytes, width="stretch")
                     else:
+                        slide_image = Image.open(io.BytesIO(slide_detail_bytes)).convert("RGB")
+                        slide_image = slide_image.resize((SHAPE_PICKER_WIDTH, SHAPE_PICKER_HEIGHT))
                         click = streamlit_image_coordinates(
-                            Image.open(io.BytesIO(slide_detail_bytes)),
+                            slide_image,
                             key=f"template_slide_click_{hash(template_bytes)}_{template_body_layout_index}",
                         )
                         if click and click.get("x") is not None and click.get("y") is not None:
@@ -559,7 +608,11 @@ if df is not None:
                             if st.session_state.get(click_state_key) != click_coordinates:
                                 st.session_state[click_state_key] = click_coordinates
                                 selected_shape = _shape_at_preview_coordinates(
-                                    text_shapes, click_coordinates[0], click_coordinates[1]
+                                    text_shapes,
+                                    click_coordinates[0],
+                                    click_coordinates[1],
+                                    preview_width=SHAPE_PICKER_WIDTH,
+                                    preview_height=SHAPE_PICKER_HEIGHT,
                                 )
                                 if selected_shape:
                                     st.session_state[shape_selection_key] = int(selected_shape["shape_id"])
@@ -573,7 +626,7 @@ if df is not None:
                     "Số dòng dữ liệu Excel trên mỗi slide",
                     min_value=1,
                     max_value=20,
-                    value=4,
+                    value=1,
                     step=1,
                     help="Mỗi slide lấy liên tiếp số dòng này từ Excel. Ví dụ: chọn 4 thì mỗi slide lấy 4 dòng; TênCột.1, TênCột.2... lần lượt là giá trị ở dòng 1, dòng 2... trong nhóm.",
                 )
@@ -619,8 +672,12 @@ if df is not None:
                     default_cols: list[str] = []
                     lower_sample = sample_text.lower()
                     for col in df.columns:
-                        if str(col).lower() in lower_sample:
-                            default_cols = [col]
+                        matching_options = [
+                            option for option in column_options
+                            if option == col or option.startswith(f"{col}.")
+                        ]
+                        if str(col).lower() in lower_sample and matching_options:
+                            default_cols = [matching_options[0]]
                             break
                     thumb_col, map_col, size_col = st.columns([1, 3, 1])
                     with thumb_col:
@@ -628,11 +685,17 @@ if df is not None:
                         if highlight_bytes:
                             st.image(highlight_bytes, width="stretch")
                     with map_col:
+                        shape_map_key = f"shape_map_{template_body_layout_index}_{shape_id}"
+                        current_shape_mapping = st.session_state.get(shape_map_key)
+                        if isinstance(current_shape_mapping, list):
+                            st.session_state[shape_map_key] = [
+                                column for column in current_shape_mapping if column in column_options
+                            ]
                         selected = st.multiselect(
                             label,
                             options=column_options,
                             default=default_cols,
-                            key=f"shape_map_{template_body_layout_index}_{shape_id}",
+                            key=shape_map_key,
                         )
                     with size_col:
                         size_value = st.number_input(
@@ -776,11 +839,12 @@ if df is not None:
                                     shape_center = int(shape["left"]) + int(shape["width"]) // 2
                                     column_index = 1 if center_span == 0 else round((shape_center - leftmost_center) * 2 / center_span)
                                     with shape_button_cols[column_index]:
-                                        st.button(
-                                            f"Shape {shape_index}: {sample_text or '(rong)'}",
+                                     st.button(
+                                            f"Shape {shape_index}",
                                             key=f"select_drag_shape_{template_state_id}_{template_body_layout_index}_{shape_id}",
                                             type="primary" if shape_id == selected_shape_id else "secondary",
                                             use_container_width=True,
+                                            help=sample_text or "Shape trống",
                                             on_click=_select_drag_shape,
                                             args=(shape_id,),
                                         )

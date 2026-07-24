@@ -77,6 +77,22 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(values[0], "a,b,c,d")
         self.assertEqual(values[1], "e,f,g,k")
 
+    def test_max_slides_counts_grouped_template_slides(self):
+        template_bytes = create_builtin_template_bytes("modern_blue")
+        df = pd.DataFrame({"title": ["A", "B", "C", "D", "E"], "body": ["1", "2", "3", "4", "5"]})
+        options = DeckOptions(
+            deck_title="Deck",
+            slide_title_column="title",
+            slide_content_columns=["body"],
+            template_pptx_bytes=template_bytes,
+            template_group_rows_per_slide=2,
+            max_slides=2,
+        )
+
+        result = create_pptx_bytes(df, options)
+
+        self.assertEqual(len(Presentation(io.BytesIO(result)).slides), 3)
+
     def test_preview_template_text_shapes_returns_stable_shape_id(self):
         template_bytes = create_builtin_template_bytes("modern_blue")
 

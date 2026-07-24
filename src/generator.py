@@ -1113,11 +1113,12 @@ def create_pptx_bytes(df: pd.DataFrame, options: DeckOptions) -> bytes:
 
     theme = _resolve_theme(options.theme_name)
 
+    rows_per_slide = max(1, int(options.template_group_rows_per_slide or 1)) if options.template_pptx_bytes else 1
     working_df = df
     if options.max_slides is not None and options.max_slides > 0:
-        working_df = df.head(options.max_slides)
+        row_limit = options.max_slides * rows_per_slide
+        working_df = df.head(row_limit)
 
-    rows_per_slide = max(1, int(options.template_group_rows_per_slide or 1)) if options.template_pptx_bytes else 1
     slide_groups = [working_df.iloc[start : start + rows_per_slide] for start in range(0, len(working_df), rows_per_slide)]
     total_slides = len(slide_groups) + 1 if options.template_pptx_bytes else len(working_df) + 1
 
