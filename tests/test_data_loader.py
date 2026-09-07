@@ -1,8 +1,10 @@
+import io
 import unittest
 
 import pandas as pd
+from openpyxl import Workbook
 
-from src.data_loader import normalize_dataframe, validate_dataframe
+from src.data_loader import normalize_dataframe, read_excel_all_sheets, validate_dataframe
 
 
 class DataLoaderTests(unittest.TestCase):
@@ -22,6 +24,22 @@ class DataLoaderTests(unittest.TestCase):
         df = validate_dataframe(pd.DataFrame({"title": ["A"]}))
         self.assertEqual(list(df.columns), ["title"])
         self.assertEqual(len(df), 1)
+
+    def test_read_excel_all_sheets_returns_non_empty_sheets(self):
+        workbook = Workbook()
+        first = workbook.active
+        first.title = "First"
+        first.append(["Title", "Content"])
+        first.append(["A", "B"])
+        second = workbook.create_sheet("Empty")
+        second.append([None, None])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+
+        result = read_excel_all_sheets(buffer.getvalue())
+
+        self.assertEqual(list(result), ["First"])
+        self.assertEqual(result["First"].shape, (1, 2))
 
 
 if __name__ == "__main__":

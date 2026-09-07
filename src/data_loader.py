@@ -49,7 +49,7 @@ def read_excel_all_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
         for sheet in excel_file.sheet_names:
             df = pd.read_excel(excel_file, sheet_name=sheet, engine="openpyxl")
             normalized = normalize_dataframe(df)
-            if not normalized.empty and len(normalized.columns) >= MIN_REQUIRED_COLUMNS:
+            if not normalized.empty:
                 result[sheet] = normalized
     return result
 

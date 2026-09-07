@@ -13,7 +13,7 @@ from pathlib import Path
 def _project_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[1]
+    return Path(__file__).resolve().parent
 
 
 def _find_free_port() -> int:
