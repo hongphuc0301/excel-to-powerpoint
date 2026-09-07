@@ -9,6 +9,16 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+try:
+    from src.runtime_paths import (
+        bundled_template_dir,
+        ensure_user_template_dir,
+        resource_root,
+        user_template_dir,
+    )
+except ImportError:
+    from runtime_paths import bundled_template_dir, ensure_user_template_dir, resource_root, user_template_dir
 from PIL import Image
 
 try:
@@ -72,8 +82,9 @@ with source_col:
     source = st.radio("Nguồn dữ liệu", ["Excel", "Google Sheets"], horizontal=True)
 
 
-DEFAULT_LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "logo_nhinhi.png"
-USER_TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates"
+DEFAULT_LOGO_PATH = resource_root() / "assets" / "logo_nhinhi.png"
+BUNDLED_TEMPLATE_DIR = bundled_template_dir()
+USER_TEMPLATE_DIR = ensure_user_template_dir()
 
 
 def _sanitize_output_name(value: str, fallback: str) -> str:
@@ -96,15 +107,18 @@ def _sanitize_template_file_name(value: str) -> str:
 
 
 def _list_user_templates() -> list[Path]:
-    if not USER_TEMPLATE_DIR.exists():
-        return []
-    return sorted(USER_TEMPLATE_DIR.glob("*.pptx"), key=lambda p: p.stat().st_mtime, reverse=True)
+    templates: dict[str, Path] = {}
+    for directory in (BUNDLED_TEMPLATE_DIR, USER_TEMPLATE_DIR):
+        if directory.exists():
+            for path in directory.glob("*.pptx"):
+                templates[path.name.lower()] = path
+    return sorted(templates.values(), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def _save_user_template(file_name: str, file_bytes: bytes) -> Path:
     _validate_template_bytes(file_bytes)
-    USER_TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
-    target = USER_TEMPLATE_DIR / _sanitize_template_file_name(file_name)
+    target_dir = ensure_user_template_dir()
+    target = target_dir / _sanitize_template_file_name(file_name)
     target.write_bytes(file_bytes)
     return target
 

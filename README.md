@@ -38,21 +38,33 @@ Can build tren dung he dieu hanh muc tieu: Windows build ra `.exe`, macOS build 
 
 ### Windows
 
+PyInstaller phải được chạy trên Windows để tạo `.exe`. Tạo hai artifact riêng:
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pyinstaller
+
+$env:EXCELTOPP_BUILD = "onedir"
 .\.venv\Scripts\python.exe -m PyInstaller --clean --noconfirm packaging.spec
 .\dist\ExcelToPowerPoint\ExcelToPowerPoint.exe
+
+$env:EXCELTOPP_BUILD = "onefile"
+.\.venv\Scripts\python.exe -m PyInstaller --clean --noconfirm packaging.spec
+.\dist\ExcelToPowerPointOneFile.exe
 ```
+
+Bản `onedir` là thư mục portable cần gửi nguyên thư mục `dist/ExcelToPowerPoint`. Bản `onefile` là một file `.exe` duy nhất. Cả hai đều đã chứa Python, Streamlit và dependency runtime nên máy người dùng không cần cài Python.
 
 ### macOS
 
 ```bash
 .venv/bin/python -m pip install pyinstaller
-.venv/bin/python -m PyInstaller --clean --noconfirm packaging.spec
+EXCELTOPP_BUILD=onedir .venv/bin/python -m PyInstaller --clean --noconfirm packaging.spec
 ./dist/ExcelToPowerPoint/ExcelToPowerPoint
 ```
 
-Ban co the nen thu muc `dist/ExcelToPowerPoint` thanh ZIP de gui cho may khac cung he dieu hanh. May nguoi dung van can macOS/Windows phu hop va co the can cho phep mo ung dung lan dau.
+Bản macOS cần được build trên macOS tương ứng; PyInstaller không cross-compile giữa Windows và macOS.
+
+Template import được lưu ngoài bundle. Mặc định app dùng thư mục `data/templates` cạnh executable nếu có quyền ghi, sau đó fallback sang `%LOCALAPPDATA%/ExcelToPowerPoint/templates` trên Windows. Có thể đặt thư mục khác bằng biến môi trường `EXCELTOPP_DATA_DIR`. Google Sheets cần URL public và kết nối HTTPS.
 
 ## Cai dat va chay ung dung
 
