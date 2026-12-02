@@ -936,8 +936,8 @@ def _render_slide_thumbnail(
                 width_px = 2
 
         if is_highlighted:
-            fill = (255, 214, 140)
-            outline = (214, 90, 30)
+            fill = (176, 205, 244)
+            outline = (55, 116, 220)
             width_px = 3
 
         draw.rectangle((x1, y1, x2, y2), fill=fill, outline=outline, width=width_px)
@@ -1023,6 +1023,7 @@ def preview_template_slide_detail(
     slide_index: int,
     width: int = 640,
     height: int = 360,
+    highlight_index: int | None = None,
 ) -> bytes:
     """Render one template slide with shape index badges, for side-by-side mapping UI."""
     presentation = Presentation(io.BytesIO(template_pptx_bytes))
@@ -1042,6 +1043,7 @@ def preview_template_slide_detail(
         height=height,
         mark_text_shapes=True,
         draw_text=False,
+        highlight_index=highlight_index,
     )
 
 
