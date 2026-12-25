@@ -15,7 +15,6 @@ import {
   FolderOpen,
   GripVertical,
   Layers,
-  Presentation,
   Rocket,
   RotateCcw,
   Sliders,
@@ -656,12 +655,12 @@ export default function App() {
     <div className="app-shell">
       <header className="app-header">
         <div className="brand">
-          <div className="brand-icon">
-            <Presentation size={20} />
+          <div className="brand-icon" aria-hidden="true">
+            <img src="/favicon.svg" alt="" width={40} height={40} />
           </div>
           <div>
-            <h1>PowerPoint Generator Studio</h1>
-            <p>FastAPI + React — kéo thả trực tiếp lên slide mẫu, xem dữ liệu tức thì</p>
+            <h1>Excel to PowerPoint Studio</h1>
+            <p>Kéo thả trực tiếp từ Excel / Sheets lên slide mẫu, xem dữ liệu & hiệu ứng tức thì</p>
           </div>
         </div>
         <div className="header-badge">

@@ -1046,6 +1046,18 @@ if (_FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIST / "assets")), name="frontend-assets")
 
 
+@app.get("/favicon.svg", include_in_schema=False)
+@app.get("/favicon.ico", include_in_schema=False)
+def serve_favicon():
+    for candidate in (
+        _FRONTEND_DIST / "favicon.svg",
+        resource_root() / "frontend" / "public" / "favicon.svg",
+    ):
+        if candidate.exists():
+            return FileResponse(str(candidate), media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Favicon not found.")
+
+
 @app.get("/", include_in_schema=False)
 def serve_spa_root():
     index_file = _FRONTEND_DIST / "index.html"
