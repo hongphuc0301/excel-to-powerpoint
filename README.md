@@ -2,6 +2,12 @@
 
 Tool web bang Python giup tu dong tao file .pptx tu du lieu Excel hoac Google Sheets.
 
+## Lien ket nhanh
+
+- **Web su dung truc tiep (Render)**: https://excel-to-powerpoint-studio.onrender.com
+- **Kho ma nguon GitHub (`main`)**: https://github.com/hongphuc0301/excel-to-powerpoint
+- **Trang theo doi build/deploy (Render Dashboard)**: https://dashboard.render.com/web/srv-dcn3da4ipgvc73b694hg
+
 ### Windows PowerShell
 
 ```powershell
