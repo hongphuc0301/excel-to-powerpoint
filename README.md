@@ -81,10 +81,14 @@ Mac dinh app chay tai http://localhost:8501.
 
 - `launcher.py`: khoi dong Streamlit va mo trinh duyet
 - `packaging.spec`: cau hinh PyInstaller cho Windows/macOS
+- `src/api.py`: Backend REST API bang FastAPI (tu dong phuc vu SPA `frontend/dist`)
 - `src/app.py`: UI Streamlit
-- `src/data_loader.py`: Doc du lieu tu Excel/Google Sheets
-- `src/generator.py`: Sinh file PowerPoint
-- `src/cli.py`: Chay bang command line
+- `src/data_loader.py`: Doc du lieu tu Excel (`.xlsx`), CSV va Google Sheets
+- `src/generator.py`: Sinh file PowerPoint, hieu ung trinh chieu va render anh xem truoc
+- `src/template_library.py`: Thu vien 10 mau PPTX co san (giang day tieng Anh/Nhat co hieu ung & tong hop)
+- `src/presets.py`: Luu va nap cau hinh anh xa JSON dung chung cho Web UI & CLI
+- `src/cli.py`: Chay bang command line (ho tro `--preset`, `--all-sheets`, `--google-sheet`)
+- `frontend/`: Giao dien web React + TypeScript + Vite (keo tha truc tiep len slide, thu vien mau co anh, xem truoc toan man hinh)
 
 ## Kiem tra nhanh
 
@@ -92,3 +96,36 @@ Mac dinh app chay tai http://localhost:8501.
 python3 -m unittest discover -s tests
 python3 -m py_compile src/*.py launcher.py
 ```
+
+## Giao dien FastAPI + React (v2)
+
+Chay ban production (FastAPI phuc vu ca API `/api/*`, Swagger `/docs` va giao dien React da build tai `http://127.0.0.1:8000`):
+
+```powershell
+# Build frontend mot lan (hoac sau khi sua frontend/)
+cd frontend
+npm install
+npm run build
+cd ..
+
+# Khoi dong server
+.\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+Hoac chay che do phat trien (hot-reload):
+- Terminal 1 (Backend): `.\.venv\Scripts\python.exe -m uvicorn src.api:app --reload --port 8000`
+- Terminal 2 (Frontend): `cd frontend; npm run dev` (truy cap `http://localhost:5173`)
+
+## Trien khai len web (co link dung truc tiep)
+
+Du an da co san `Dockerfile` (multi-stage build React + FastAPI + font tieng Viet/Nhat) va `render.yaml`:
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/hongphuc0301/excel-to-powerpoint)
+
+- **Render.com (khuyen dung — chay ban FastAPI + React day du)**: Nhan nut **Deploy to Render** o tren hoac vao Render -> **New +** -> **Blueprint** -> chon repo `hongphuc0301/excel-to-powerpoint`.
+- **Streamlit Community Cloud (ban giao dien Streamlit)**: Ket noi repo va chon Main file path la `src/app.py`.
+- **Docker tu host**:
+  ```bash
+  docker build -t exceltopp .
+  docker run -p 8000:8000 exceltopp
+  ```

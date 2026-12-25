@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: excel-to-powerpoint-studio
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: EXCELTOPP_DATA_DIR
+        value: /tmp/exceltopp_data

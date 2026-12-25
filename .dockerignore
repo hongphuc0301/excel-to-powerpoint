@@ -1,0 +1,15 @@
+.git/
+.venv/
+.tmp/
+build/
+dist/
+data/
+templates/
+tests/
+__pycache__/
+*.py[cod]
+*.exe
+*.log
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo

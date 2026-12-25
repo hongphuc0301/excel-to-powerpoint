@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import inspect
 import re
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -15,10 +17,9 @@ try:
         bundled_template_dir,
         ensure_user_template_dir,
         resource_root,
-        user_template_dir,
     )
 except ImportError:
-    from runtime_paths import bundled_template_dir, ensure_user_template_dir, resource_root, user_template_dir
+    from runtime_paths import bundled_template_dir, ensure_user_template_dir, resource_root
 from PIL import Image
 
 try:
@@ -29,13 +30,14 @@ try:
         available_layout_modes,
         available_theme_names,
         create_pptx_bytes,
-        preview_template_shape_highlight,
         preview_template_slide_detail,
-        preview_template_slides,
+        preview_template_slide_titles,
         preview_template_text_shapes,
-        render_pptx_slide_previews,
+        get_pptx_slide_count,
+        render_pptx_slide_preview,
         suggest_columns,
     )
+    from src.presets import build_mapping_preset, parse_preset_json, serialize_preset_json
     from src.template_library import available_builtin_templates, create_builtin_template_bytes, get_builtin_template_by_name
 except ImportError:
     import data_loader as _data_loader
@@ -45,20 +47,28 @@ except ImportError:
         available_layout_modes,
         available_theme_names,
         create_pptx_bytes,
-        preview_template_shape_highlight,
         preview_template_slide_detail,
-        preview_template_slides,
+        preview_template_slide_titles,
         preview_template_text_shapes,
-        render_pptx_slide_previews,
+        get_pptx_slide_count,
+        render_pptx_slide_preview,
         suggest_columns,
     )
+    from presets import build_mapping_preset, parse_preset_json, serialize_preset_json
     from template_library import available_builtin_templates, create_builtin_template_bytes, get_builtin_template_by_name
 
 
 list_excel_sheets = _data_loader.list_excel_sheets
 read_excel_bytes = _data_loader.read_excel_bytes
 read_google_sheet = _data_loader.read_google_sheet
+read_csv_bytes = getattr(_data_loader, "read_csv_bytes", None)
 read_excel_all_sheets = getattr(_data_loader, "read_excel_all_sheets", None)
+
+
+if read_csv_bytes is None:
+    def read_csv_bytes(file_bytes: bytes, source_name: str = "File CSV") -> pd.DataFrame:
+        df = pd.read_csv(io.BytesIO(file_bytes))
+        return _data_loader.validate_dataframe(_data_loader.normalize_dataframe(df), source_name)
 
 
 if read_excel_all_sheets is None:
@@ -300,7 +310,7 @@ st.markdown(
             <div class="workspace-brand-mark">▦</div>
             <div>
                 <div class="workspace-brand-title">PowerPoint Generator</div>
-                <div class="workspace-brand-subtitle">Build presentation decks from Excel or Google Sheets</div>
+                <div class="workspace-brand-subtitle">Tạo bài trình chiếu tự động từ Excel, CSV hoặc Google Sheets</div>
             </div>
         </div>
     </div>
@@ -312,20 +322,20 @@ progress_slot = st.empty()
 with st.container(border=True, key="data-source-panel"):
     source_header_col, source_control_col = st.columns([2, 3], vertical_alignment="center")
     with source_header_col:
-        st.markdown('<div class="panel-eyebrow">DATA SOURCE</div>', unsafe_allow_html=True)
-        st.caption("Choose the spreadsheet that powers this deck.")
+        st.markdown('<div class="panel-eyebrow">NGUỒN DỮ LIỆU</div>', unsafe_allow_html=True)
+        st.caption("Chọn bảng tính để tạo bộ slide trình chiếu.")
     with source_control_col:
         if hasattr(st, "segmented_control"):
             source = st.segmented_control(
                 "Nguồn dữ liệu",
-                ["Excel", "Google Sheets"],
-                default="Excel",
+                ["Excel / CSV", "Google Sheets"],
+                default="Excel / CSV",
                 label_visibility="collapsed",
-            )
+            ) or "Excel / CSV"
         else:
             source = st.radio(
                 "Nguồn dữ liệu",
-                ["Excel", "Google Sheets"],
+                ["Excel / CSV", "Google Sheets"],
                 horizontal=True,
                 label_visibility="collapsed",
             )
@@ -363,12 +373,59 @@ def _list_user_templates() -> list[Path]:
     return sorted(templates.values(), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def _bytes_digest(data: bytes | None) -> str:
+    if not data:
+        return "empty"
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def _is_user_managed_template(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(USER_TEMPLATE_DIR.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def _save_user_template(file_name: str, file_bytes: bytes) -> Path:
     _validate_template_bytes(file_bytes)
     target_dir = ensure_user_template_dir()
     target = target_dir / _sanitize_template_file_name(file_name)
     target.write_bytes(file_bytes)
     return target
+
+
+def _delete_user_template(template_path: Path) -> bool:
+    if not _is_user_managed_template(template_path):
+        return False
+    if template_path.exists() and template_path.is_file():
+        template_path.unlink()
+        return True
+    return False
+
+
+def _filter_shape_map_for_columns(
+    shape_column_map: dict[int, list[str]] | None,
+    columns: list[str],
+    rows_per_slide: int,
+) -> dict[int, list[str]] | None:
+    if not shape_column_map:
+        return None
+    valid_columns = set(columns)
+    filtered: dict[int, list[str]] = {}
+    for shape_id, mapped_cols in shape_column_map.items():
+        kept: list[str] = []
+        for col in mapped_cols:
+            if col in valid_columns:
+                kept.append(col)
+                continue
+            base_col, dot, idx_str = col.rpartition(".")
+            if dot and base_col in valid_columns and idx_str.isdigit():
+                if rows_per_slide <= 1 or 1 <= int(idx_str) <= rows_per_slide:
+                    kept.append(col)
+        if kept:
+            filtered[shape_id] = kept
+    return filtered or None
 
 
 def _validate_template_bytes(file_bytes: bytes) -> None:
@@ -399,28 +456,7 @@ def _arrow_safe_preview(df: pd.DataFrame) -> pd.DataFrame:
     return safe_df
 
 
-def _grouped_slide_overview(df: pd.DataFrame, rows_per_slide: int) -> pd.DataFrame:
-    group_size = max(1, int(rows_per_slide))
-    overview_rows: list[dict[str, object]] = []
-
-    for group_start in range(0, len(df), group_size):
-        group = df.iloc[group_start : group_start + group_size]
-        slide_number = (group_start // group_size) + 1
-        excel_rows = ", ".join(str(row_number + 2) for row_number in range(group_start, group_start + len(group)))
-        overview_row: dict[str, object] = {
-                    "Số slide": slide_number,
-                    "Số dòng Excel": excel_rows,
-                    "Số dòng trong nhóm": len(group),
-        }
-        for position, (_, row) in enumerate(group.iterrows(), start=1):
-            for column in df.columns:
-                overview_row[f"{column}.{position}"] = row[column]
-        overview_rows.append(overview_row)
-
-    return pd.DataFrame(overview_rows)
-
-
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _read_default_logo(path_str: str) -> bytes | None:
     p = Path(path_str)
     if p.exists() and p.is_file():
@@ -428,26 +464,50 @@ def _read_default_logo(path_str: str) -> bytes | None:
     return None
 
 
-@st.cache_data(show_spinner=False)
-def _cached_template_previews(template_pptx_bytes: bytes) -> list[dict[str, object]]:
-    return preview_template_slides(template_pptx_bytes, max_items=80)
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_builtin_template_bytes(key: str) -> bytes | None:
+    return create_builtin_template_bytes(key)
 
 
-@st.cache_data(show_spinner=False)
-def _cached_template_text_shapes(template_pptx_bytes: bytes, slide_index: int) -> list[dict[str, object]]:
-    return preview_template_text_shapes(template_pptx_bytes, slide_index)
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_read_template_file(path_str: str, mtime_ns: int) -> bytes:
+    return Path(path_str).read_bytes()
 
 
-@st.cache_data(show_spinner=False)
-def _cached_template_slide_detail(template_pptx_bytes: bytes, slide_index: int, highlight_index: int | None = None) -> bytes:
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_validate_template_bytes(digest: str, _file_bytes: bytes) -> bool:
+    _validate_template_bytes(_file_bytes)
+    return True
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_template_slide_titles(digest: str, _template_pptx_bytes: bytes) -> list[dict[str, object]]:
+    return preview_template_slide_titles(_template_pptx_bytes, max_items=80)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_template_text_shapes(digest: str, _template_pptx_bytes: bytes, slide_index: int) -> list[dict[str, object]]:
+    return preview_template_text_shapes(_template_pptx_bytes, slide_index)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _cached_template_slide_detail(
+    digest: str,
+    _template_pptx_bytes: bytes,
+    slide_index: int,
+    highlight_index: int | None = None,
+    width: int = 640,
+    height: int | None = None,
+) -> bytes:
     supported = inspect.signature(preview_template_slide_detail).parameters
-    if highlight_index is None or "highlight_index" not in supported:
-        return preview_template_slide_detail(template_pptx_bytes, slide_index)
-    return preview_template_slide_detail(
-        template_pptx_bytes,
-        slide_index,
-        highlight_index=highlight_index,
-    )
+    kwargs: dict[str, object] = {}
+    if "width" in supported:
+        kwargs["width"] = width
+    if height is not None and "height" in supported:
+        kwargs["height"] = height
+    if highlight_index is not None and "highlight_index" in supported:
+        kwargs["highlight_index"] = highlight_index
+    return preview_template_slide_detail(_template_pptx_bytes, slide_index, **kwargs)
 
 
 def _shape_at_preview_coordinates(
@@ -478,37 +538,78 @@ SHAPE_PICKER_WIDTH = 420
 SHAPE_PICKER_HEIGHT = 236
 
 
-@st.cache_data(show_spinner=False)
-def _cached_shape_highlight(template_pptx_bytes: bytes, slide_index: int, shape_index: int) -> bytes:
-    return preview_template_shape_highlight(template_pptx_bytes, slide_index, shape_index)
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_generated_slide_count(digest: str, _pptx_bytes: bytes) -> int:
+    return get_pptx_slide_count(_pptx_bytes)
 
 
-@st.cache_data(show_spinner=False)
-def _cached_generated_slide_previews(pptx_bytes: bytes) -> list[bytes]:
-    return render_pptx_slide_previews(pptx_bytes)
+@st.cache_data(show_spinner=False, max_entries=64)
+def _cached_generated_slide_preview(digest: str, _pptx_bytes: bytes, slide_index: int) -> bytes:
+    return render_pptx_slide_preview(_pptx_bytes, slide_index)
 
 
-def load_df_from_excel() -> tuple[pd.DataFrame | None, bytes | None, list[str]]:
-    uploaded = st.file_uploader("Tải lên file Excel", type=["xlsx", "xls"])
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_excel_sheet_names(digest: str, _file_bytes: bytes) -> list[str]:
+    return list_excel_sheets(_file_bytes)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_excel_sheet(digest: str, _file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
+    return read_excel_bytes(_file_bytes, sheet_name=sheet_name)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_csv_bytes(digest: str, _file_bytes: bytes) -> pd.DataFrame:
+    return read_csv_bytes(_file_bytes)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_excel_sheets(digest: str, _file_bytes: bytes) -> dict[str, pd.DataFrame]:
+    return read_excel_all_sheets(_file_bytes)
+
+
+@st.cache_data(show_spinner=False, ttl="5m", max_entries=32)
+def _cached_google_sheet(sheet_url_or_id: str) -> pd.DataFrame:
+    return read_google_sheet(sheet_url_or_id)
+
+
+def _suggest_dated_output_name(source_name: str | None, extension: str) -> str:
+    raw = (source_name or "").strip()
+    stem = re.sub(r"\.(xlsx|xls|csv)$", "", raw, flags=re.IGNORECASE).strip()
+    clean_stem = _sanitize_output_name(stem, "slides")
+    date_tag = datetime.now().strftime("%d-%m-%Y")
+    return f"{clean_stem}_{date_tag}.{extension}"
+
+
+def load_df_from_excel() -> tuple[pd.DataFrame | None, bytes | None, list[str], str]:
+    uploaded = st.file_uploader("Tải lên file Excel (.xlsx) hoặc CSV", type=["xlsx", "csv"])
     if not uploaded:
-        return None, None, []
+        return None, None, [], ""
 
     file_bytes = uploaded.getvalue()
-    sheet_names = list_excel_sheets(file_bytes)
+    file_digest = _bytes_digest(file_bytes)
+    st.session_state.uploaded_source_name = uploaded.name or "slides"
+    file_name = (uploaded.name or "").lower()
+    if file_name.endswith(".csv"):
+        st.session_state.current_excel_sheet = "csv"
+        df = _cached_csv_bytes(file_digest, file_bytes)
+        return df, None, [], file_digest
+
+    sheet_names = _cached_excel_sheet_names(file_digest, file_bytes)
     if not sheet_names:
         st.warning("File Excel không có sheet nào.")
-        return None, file_bytes, []
+        return None, file_bytes, [], file_digest
 
     sheet_name = st.selectbox(
-        "Chọn Sheet để preview",
+        "Chọn sheet để xem trước",
         sheet_names,
         index=0,
         key="excel_sheet_selector",
     )
     st.session_state.current_excel_sheet = sheet_name
-    df = read_excel_bytes(file_bytes, sheet_name=sheet_name)
+    df = _cached_excel_sheet(file_digest, file_bytes, sheet_name)
 
-    return df, file_bytes, sheet_names
+    return df, file_bytes, sheet_names, file_digest
 
 
 def _batch_export_zip(
@@ -530,44 +631,80 @@ def _batch_export_zip(
     logo_image_bytes: bytes | None,
     logo_position: str,
     logo_width_inches: float,
-    max_slides: int,
+    max_slides: int | None,
+    progress_callback=None,
 ) -> bytes:
-    sheet_map = read_excel_all_sheets(file_bytes)
+    file_digest = _bytes_digest(file_bytes)
+    sheet_map = _cached_excel_sheets(file_digest, file_bytes)
     if not sheet_map:
-        raise ValueError("Không có sheet nào có dữ liệu để export.")
+        raise ValueError("Không có sheet nào có dữ liệu để xuất file.")
+
+    tasks: list[tuple[int, str, pd.DataFrame, DeckOptions]] = []
+    for order_idx, (sheet_name, df) in enumerate(sheet_map.items()):
+        title_col, content_cols, subtitle_col = suggest_columns(df)
+        sheet_shape_map = _filter_shape_map_for_columns(
+            template_shape_column_map,
+            list(df.columns),
+            int(template_group_rows_per_slide),
+        )
+        if not content_cols and not sheet_shape_map:
+            continue
+
+        options = _make_deck_options(
+            deck_title=f"{base_title} - {sheet_name}",
+            slide_title_column=title_col,
+            slide_content_columns=content_cols,
+            subtitle_column=subtitle_col,
+            theme_name=theme_name,
+            layout_mode=layout_mode,
+            background_style=background_style,
+            template_pptx_bytes=template_pptx_bytes,
+            template_cover_layout_index=template_cover_layout_index,
+            template_body_layout_index=template_body_layout_index,
+            template_shape_column_map=sheet_shape_map,
+            template_shape_value_separator=template_shape_value_separator,
+            template_shape_font_size_map=template_shape_font_size_map if sheet_shape_map else None,
+            template_text_font_name=template_text_font_name,
+            template_group_rows_per_slide=template_group_rows_per_slide,
+            auto_advance_seconds=auto_advance_seconds,
+            reveal_template_shapes=reveal_template_shapes,
+            logo_image_bytes=logo_image_bytes,
+            logo_position=logo_position,
+            logo_width_inches=logo_width_inches,
+            max_slides=max_slides,
+        )
+        tasks.append((order_idx, sheet_name, df, options))
+
+    total = len(tasks)
+    if total == 0:
+        raise ValueError("Không có sheet nào hợp lệ để tạo file PowerPoint.")
+
+    rendered: dict[int, tuple[str, bytes]] = {}
+    max_workers = min(4, total)
+    if max_workers == 1:
+        order_idx, sheet_name, df, options = tasks[0]
+        rendered[order_idx] = (sheet_name, create_pptx_bytes(df, options))
+        if progress_callback:
+            progress_callback(1, 1, sheet_name)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_map = {
+                executor.submit(create_pptx_bytes, df, options): (order_idx, sheet_name)
+                for order_idx, sheet_name, df, options in tasks
+            }
+            done_count = 0
+            for future in as_completed(future_map):
+                order_idx, sheet_name = future_map[future]
+                rendered[order_idx] = (sheet_name, future.result())
+                done_count += 1
+                if progress_callback:
+                    progress_callback(done_count, total, sheet_name)
 
     zip_buffer = io.BytesIO()
     used_names: set[str] = set()
     with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for sheet_name, df in sheet_map.items():
-            title_col, content_cols, subtitle_col = suggest_columns(df)
-            if not content_cols and not template_shape_column_map:
-                continue
-
-            options = _make_deck_options(
-                deck_title=f"{base_title} - {sheet_name}",
-                slide_title_column=title_col,
-                slide_content_columns=content_cols,
-                subtitle_column=subtitle_col,
-                theme_name=theme_name,
-                layout_mode=layout_mode,
-                background_style=background_style,
-                template_pptx_bytes=template_pptx_bytes,
-                template_cover_layout_index=template_cover_layout_index,
-                template_body_layout_index=template_body_layout_index,
-                template_shape_column_map=template_shape_column_map,
-                template_shape_value_separator=template_shape_value_separator,
-                template_shape_font_size_map=template_shape_font_size_map,
-                template_text_font_name=template_text_font_name,
-                template_group_rows_per_slide=template_group_rows_per_slide,
-                auto_advance_seconds=auto_advance_seconds,
-                reveal_template_shapes=reveal_template_shapes,
-                logo_image_bytes=logo_image_bytes,
-                logo_position=logo_position,
-                logo_width_inches=logo_width_inches,
-                max_slides=max_slides,
-            )
-            pptx_data = create_pptx_bytes(df, options)
+        for order_idx in sorted(rendered.keys()):
+            sheet_name, pptx_data = rendered[order_idx]
             safe_sheet = _sanitize_output_name(sheet_name, "sheet")
             output_file = f"{safe_sheet}.pptx"
             suffix = 2
@@ -587,7 +724,7 @@ def load_df_from_google_sheets() -> pd.DataFrame | None:
 
     if st.button("Tải dữ liệu Google Sheets"):
         with st.spinner("Đang tải dữ liệu..."):
-            return read_google_sheet(value)
+            return _cached_google_sheet(value.strip())
     return None
 
 
@@ -603,6 +740,8 @@ if "excel_sheet_context" not in st.session_state:
     st.session_state.excel_sheet_context = None
 if "generated_pptx" not in st.session_state:
     st.session_state.generated_pptx = None
+if "generated_pptx_digest" not in st.session_state:
+    st.session_state.generated_pptx_digest = ""
 if "generated_output_name" not in st.session_state:
     st.session_state.generated_output_name = "slides.pptx"
 if "slideshow_index" not in st.session_state:
@@ -619,10 +758,15 @@ elif st.session_state.data_source != source:
     st.session_state.slideshow_index = 0
 
 try:
-    if source == "Excel":
-        df, excel_bytes, excel_sheets = load_df_from_excel()
+    if source == "Excel / CSV":
+        df, excel_bytes, excel_sheets, file_digest = load_df_from_excel()
         if df is not None:
-            next_sheet_context = (hash(excel_bytes), st.session_state.current_excel_sheet)
+            next_sheet_context = (file_digest, st.session_state.current_excel_sheet)
+            if st.session_state.get("last_uploaded_digest") != file_digest:
+                st.session_state.last_uploaded_digest = file_digest
+                source_name = st.session_state.get("uploaded_source_name") or "slides"
+                st.session_state["output_file_name"] = _suggest_dated_output_name(source_name, "pptx")
+                st.session_state["batch_zip_file_name"] = _suggest_dated_output_name(source_name, "zip")
             if st.session_state.excel_sheet_context != next_sheet_context:
                 st.session_state.excel_sheet_context = next_sheet_context
                 st.session_state.generated_pptx = None
@@ -631,7 +775,7 @@ try:
             st.session_state.df = df
             st.session_state.excel_bytes = excel_bytes
             st.session_state.excel_sheets = excel_sheets
-        elif st.session_state.data_source == "Excel":
+        elif st.session_state.data_source == "Excel / CSV":
             st.session_state.df = None
             st.session_state.excel_bytes = None
             st.session_state.excel_sheets = []
@@ -639,6 +783,8 @@ try:
         df = load_df_from_google_sheets()
         if df is not None:
             st.session_state.df = df
+            st.session_state.generated_pptx = None
+            st.session_state.slideshow_index = 0
 except Exception as ex:
     st.error(f"Không thể đọc dữ liệu: {ex}")
 
@@ -660,10 +806,10 @@ if df is not None:
             st.caption("Tùy chỉnh giao diện và thời lượng trình chiếu.")
             settings_cols = st.columns(2)
             with settings_cols[0]:
-                theme_name = st.selectbox("Theme", options=available_theme_names(), index=0)
-                layout_mode = st.selectbox("Layout mode", options=available_layout_modes(), index=0)
-                background_style = st.selectbox("Background", options=available_background_styles(), index=1)
-                max_slides = st.number_input("Max slides (0 = all)", min_value=0, value=0, step=1)
+                theme_name = st.selectbox("Chủ đề màu", options=available_theme_names(), index=0)
+                layout_mode = st.selectbox("Kiểu bố cục", options=available_layout_modes(), index=0)
+                background_style = st.selectbox("Kiểu nền", options=available_background_styles(), index=1)
+                max_slides = st.number_input("Số slide tối đa (0 = tất cả)", min_value=0, value=0, step=1)
             with settings_cols[1]:
                 enable_auto_advance = st.checkbox("Tự động chuyển slide trong PPTX", value=False)
                 auto_advance_seconds = st.number_input("Số giây mỗi slide", min_value=1.0, max_value=60.0, value=5.0, step=0.5, disabled=not enable_auto_advance)
@@ -681,53 +827,77 @@ if df is not None:
         with st.container(border=True):
             _render_section_heading("Mẫu PowerPoint", "Chọn mẫu có sẵn hoặc tải lên file PowerPoint của bạn.")
             user_templates = _list_user_templates()
-            template_sources = ["Upload PPTX"] + (["Template đã import"] if user_templates else []) + ["Thư viện có sẵn", "Không dùng template"]
+            template_sources = ["Upload PPTX"] + (["Thư viện đã lưu"] if user_templates else []) + ["Mẫu tích hợp sẵn", "Không dùng template"]
             template_mode = st.radio("Nguồn template", template_sources, horizontal=True, index=0)
             template_bytes = None
             template_download_name = None
-            if template_mode == "Thư viện có sẵn":
+            if template_mode == "Mẫu tích hợp sẵn":
                 builtin_name = st.selectbox("Chọn phong cách", options=available_builtin_templates(), index=1)
                 builtin_template = get_builtin_template_by_name(builtin_name)
-                template_bytes = create_builtin_template_bytes(builtin_template.key)
+                template_bytes = _cached_builtin_template_bytes(builtin_template.key)
                 template_download_name = f"{builtin_template.key}.pptx"
                 st.caption(builtin_template.description)
-            elif template_mode == "Template đã import":
-                selected_path = st.selectbox("Template đã import", options=user_templates, format_func=lambda p: p.stem)
-                template_bytes = selected_path.read_bytes()
+            elif template_mode == "Thư viện đã lưu":
+                selected_path = st.selectbox(
+                    "Chọn template đã lưu",
+                    options=user_templates,
+                    format_func=lambda p: f"{p.stem} ({'tự lưu' if _is_user_managed_template(p) else 'mặc định'})",
+                )
+                template_bytes = _cached_read_template_file(str(selected_path), selected_path.stat().st_mtime_ns)
                 template_download_name = selected_path.name
                 st.caption(f"Đang dùng template trong thư viện: {selected_path.name}")
+                if _is_user_managed_template(selected_path):
+                    if st.button("Xóa template này", icon=":material/delete:", key=f"delete_tpl_{selected_path.name}"):
+                        if _delete_user_template(selected_path):
+                            st.toast(f"Đã xóa template {selected_path.name}")
+                            st.rerun()
             elif template_mode == "Upload PPTX":
-                template_file = st.file_uploader("Template PPTX", type=["pptx"])
+                template_file = st.file_uploader("Tải lên template PPTX", type=["pptx"])
                 if template_file:
                     try:
                         candidate_template_bytes = template_file.getvalue()
-                        _validate_template_bytes(candidate_template_bytes)
+                        _cached_validate_template_bytes(_bytes_digest(candidate_template_bytes), candidate_template_bytes)
                         template_bytes = candidate_template_bytes
                     except ValueError as ex:
                         st.error(str(ex))
                 template_download_name = template_file.name if template_file else None
-                st.caption("Đang dùng template đã upload." if template_bytes else "Chưa upload template, sẽ dùng style generator nội bộ.")
+                if template_bytes and template_download_name:
+                    st.caption("Đang dùng template đã tải lên.")
+                    if st.button("Lưu vào thư viện", icon=":material/bookmark_add:", key=f"save_tpl_{_bytes_digest(template_bytes)}"):
+                        try:
+                            saved_path = _save_user_template(template_download_name, template_bytes)
+                            st.success(f"Đã lưu mẫu: {saved_path.name}")
+                            st.rerun()
+                        except Exception as ex:
+                            st.error(f"Không thể lưu template: {ex}")
+                else:
+                    st.caption("Chưa tải lên template, sẽ dùng giao diện generator nội bộ.")
             else:
-                st.caption("Sẽ dùng style generator nội bộ.")
+                st.caption("Sẽ dùng giao diện generator nội bộ.")
             if template_bytes and template_download_name:
-                st.download_button("Download template để xem thử", data=template_bytes, file_name=template_download_name, mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+                st.download_button(
+                    "Tải template để xem thử",
+                    data=template_bytes,
+                    file_name=template_download_name,
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    icon=":material/download:",
+                )
+            template_digest = _bytes_digest(template_bytes) if template_bytes else ""
             template_cover_layout_index = 0
             template_body_layout_index = 1
-            template_previews = _cached_template_previews(template_bytes) if template_bytes else []
-            if template_previews:
-                slide_indices = [item["index"] for item in template_previews]
+            template_slide_titles = _cached_template_slide_titles(template_digest, template_bytes) if template_bytes else []
+            if template_slide_titles:
+                slide_indices = [item["index"] for item in template_slide_titles]
+                title_by_index = {int(item["index"]): str(item["title"]) for item in template_slide_titles}
                 def _slide_label(idx: int) -> str:
-                    for item in template_previews:
-                        if item["index"] == idx:
-                            return f"{idx}: {item['title']}"
-                    return str(idx)
+                    return f"{idx}: {title_by_index.get(int(idx), str(idx))}"
                 cover_default = 0 if 0 in slide_indices else slide_indices[0]
                 body_default = 1 if 1 in slide_indices else slide_indices[0]
-                template_cover_layout_index = st.selectbox("Cover template slide", slide_indices, index=slide_indices.index(cover_default), format_func=_slide_label)
-                template_body_layout_index = st.selectbox("Body template slide", slide_indices, index=slide_indices.index(body_default), format_func=_slide_label)
-                st.caption(f"Template có {len(template_previews)} slide preview.")
+                template_cover_layout_index = st.selectbox("Slide bìa mẫu (Cover)", slide_indices, index=slide_indices.index(cover_default), format_func=_slide_label)
+                template_body_layout_index = st.selectbox("Slide nội dung mẫu (Body)", slide_indices, index=slide_indices.index(body_default), format_func=_slide_label)
+                st.caption(f"Template có {len(template_slide_titles)} slide.")
             elif template_bytes:
-                st.warning("Không đọc được preview từ template. Hãy thử file PPTX khác.")
+                st.warning("Không đọc được danh sách slide từ template. Hãy thử file PPTX khác.")
 
         with st.container(border=True):
             _render_section_heading("Nội dung", "Chọn cột dùng làm tiêu đề và nội dung trên slide.")
@@ -742,7 +912,7 @@ if df is not None:
             )
             subtitle_col_options = ["(Không dùng)"] + list(df.columns)
             subtitle_selected = st.selectbox(
-                "Cột subtitle (optional)",
+                "Cột phụ đề (tùy chọn)",
                 subtitle_col_options,
                 index=(subtitle_col_options.index(default_subtitle) if default_subtitle else 0),
                 key=f"subtitle_col_{sheet_widget_suffix}",
@@ -753,8 +923,10 @@ if df is not None:
                 default=[c for c in default_content if c in df.columns and c != title_col],
                 key=f"content_cols_{sheet_widget_suffix}",
             )
-            with st.expander("Xem trước dữ liệu", expanded=False, icon=":material/table_view:"):
-                st.dataframe(_arrow_safe_preview(df.head(20)), width="stretch", height=260)
+            preview_data_expander = st.expander("Xem trước dữ liệu", expanded=False, icon=":material/table_view:", on_change="rerun")
+            if preview_data_expander.open:
+                with preview_data_expander:
+                    st.dataframe(_arrow_safe_preview(df.head(20)), width="stretch", height=260)
 
     max_slides_value = None if int(max_slides) == 0 else int(max_slides)
     template_shape_column_map: dict[int, list[str]] | None = None
@@ -767,43 +939,132 @@ if df is not None:
 
     with canvas:
         if template_bytes:
-            text_shapes = _cached_template_text_shapes(template_bytes, int(template_body_layout_index))
+            text_shapes = _cached_template_text_shapes(template_digest, template_bytes, int(template_body_layout_index))
+            sheet_state_id = hashlib.sha256(
+                str(st.session_state.get("current_excel_sheet") or "data").encode("utf-8")
+            ).hexdigest()[:10]
+            state_scope = f"{template_digest}_{sheet_state_id}_{template_body_layout_index}"
+            canonical_mapping_key = f"canonical_shape_mapping_{state_scope}"
+            canonical_font_size_key = f"canonical_shape_font_sizes_{state_scope}"
+            mapping_revision_key = f"mapping_revision_{state_scope}"
+            sep_widget_key = f"mapping_sep_{state_scope}"
+            font_widget_key = f"mapping_font_{state_scope}"
+            rows_widget_key = f"mapping_rows_{state_scope}"
+
+            st.session_state.setdefault(canonical_mapping_key, {})
+            st.session_state.setdefault(canonical_font_size_key, {})
+            st.session_state.setdefault(mapping_revision_key, 0)
+            st.session_state.setdefault(sep_widget_key, "Xuống dòng")
+            st.session_state.setdefault(font_widget_key, "Giữ font template")
+            st.session_state.setdefault(rows_widget_key, 1)
+
             with st.container(border=True, key="mapping-panel"):
-                _render_section_heading("Ánh xạ nội dung", "Chọn vùng văn bản trên slide mẫu, sau đó gán cột dữ liệu tương ứng.")
+                header_left, header_right = st.columns([3, 1], vertical_alignment="center")
+                with header_left:
+                    _render_section_heading("Ánh xạ nội dung", "Chọn vùng văn bản trên slide mẫu, sau đó gán cột dữ liệu tương ứng.")
+                with header_right:
+                    with st.popover("Preset JSON", icon=":material/save:", width="stretch"):
+                        st.caption("Lưu hoặc nạp lại cấu hình ánh xạ để dùng lại cho Web UI và CLI (`--preset`).")
+                        preset_upload = st.file_uploader(
+                            "Nạp file preset (.json)",
+                            type=["json"],
+                            key=f"preset_upload_{state_scope}",
+                        )
+                        if preset_upload is not None:
+                            if st.button("Áp dụng preset", type="primary", icon=":material/upload:", width="stretch", key=f"apply_preset_{state_scope}"):
+                                try:
+                                    loaded_preset = parse_preset_json(preset_upload.getvalue())
+                                    st.session_state[canonical_mapping_key] = dict(loaded_preset["template_shape_column_map"])
+                                    st.session_state[canonical_font_size_key] = dict(loaded_preset["template_shape_font_size_map"])
+                                    sep_value = loaded_preset["template_shape_value_separator"]
+                                    matched_sep_label = next(
+                                        (label for label, val in separator_options.items() if val == sep_value),
+                                        "Xuống dòng",
+                                    )
+                                    st.session_state[sep_widget_key] = matched_sep_label
+                                    font_val = loaded_preset["template_text_font_name"] or "Giữ font template"
+                                    valid_fonts = ["Arial", "Calibri", "Aptos", "Yu Gothic", "Meiryo", "Giữ font template"]
+                                    st.session_state[font_widget_key] = font_val if font_val in valid_fonts else "Giữ font template"
+                                    st.session_state[rows_widget_key] = int(loaded_preset["template_group_rows_per_slide"])
+                                    st.session_state[mapping_revision_key] = int(st.session_state.get(mapping_revision_key, 0)) + 1
+                                    st.toast("Đã áp dụng preset ánh xạ.")
+                                    st.rerun()
+                                except Exception as ex:
+                                    st.error(str(ex))
+                        current_preset = build_mapping_preset(
+                            template_cover_layout_index=int(template_cover_layout_index),
+                            template_body_layout_index=int(template_body_layout_index),
+                            template_shape_column_map=st.session_state.get(canonical_mapping_key, {}),
+                            template_shape_value_separator=separator_options.get(st.session_state.get(sep_widget_key, "Xuống dòng"), "\n"),
+                            template_shape_font_size_map=st.session_state.get(canonical_font_size_key, {}),
+                            template_text_font_name=(
+                                None
+                                if st.session_state.get(font_widget_key, "Giữ font template") == "Giữ font template"
+                                else st.session_state.get(font_widget_key)
+                            ),
+                            template_group_rows_per_slide=int(st.session_state.get(rows_widget_key, 1)),
+                            reveal_template_shapes=False,
+                            theme_name=theme_name,
+                            layout_mode=layout_mode,
+                            background_style=background_style,
+                            auto_advance_seconds=auto_advance_value,
+                            logo_position=logo_position,
+                            logo_width_inches=float(logo_width_inches),
+                            template_name=template_download_name,
+                        )
+                        st.download_button(
+                            "Tải preset hiện tại (.json)",
+                            data=serialize_preset_json(current_preset),
+                            file_name=f"preset_{_sanitize_output_name(Path(template_download_name or 'template').stem, 'template')}.json",
+                            mime="application/json",
+                            icon=":material/download:",
+                            width="stretch",
+                        )
+
                 st.markdown('<div class="mapping-steps"><span class="mapping-step active">1 · Chọn vùng</span><span class="mapping-step">2 · Gán cột dữ liệu</span><span class="mapping-step">3 · Kiểm tra kết quả</span></div>', unsafe_allow_html=True)
                 settings_cols = st.columns([2, 2, 1])
                 with settings_cols[0]:
-                    separator_label = st.selectbox("Cách nối nhiều cột trong cùng shape", list(separator_options.keys()), index=0)
+                    separator_label = st.selectbox("Cách nối nhiều cột trong cùng vùng", list(separator_options.keys()), key=sep_widget_key)
                 with settings_cols[1]:
                     font_options = ["Arial", "Calibri", "Aptos", "Yu Gothic", "Meiryo", "Giữ font template"]
-                    selected_font = st.selectbox("Font chữ output", font_options, index=font_options.index("Giữ font template"))
+                    selected_font = st.selectbox("Font chữ đầu ra", font_options, key=font_widget_key)
                 with settings_cols[2]:
-                    template_group_rows_per_slide = st.number_input("Rows / slide", min_value=1, max_value=20, value=1, step=1, help="Số dòng Excel được gom trên một slide.")
+                    template_group_rows_per_slide = st.number_input("Số dòng / slide", min_value=1, max_value=20, step=1, key=rows_widget_key, help="Số dòng dữ liệu được gom trên một slide.")
                 template_text_font_name = None if selected_font == "Giữ font template" else selected_font
                 template_shape_value_separator = separator_options[separator_label]
                 if text_shapes:
-                    sheet_state_id = abs(hash(st.session_state.get("current_excel_sheet") or "data"))
-                    shape_selection_key = f"selected_template_shape_{hash(template_bytes)}_{sheet_state_id}_{template_body_layout_index}"
+                    shape_selection_key = f"selected_template_shape_{state_scope}"
+                    drag_target_key = f"drag_target_shape_{state_scope}"
+                    mode_tracker_key = f"last_mapping_mode_{state_scope}"
+
                     shape_ids = [int(shape["shape_id"]) for shape in text_shapes]
                     shape_by_id = {int(shape["shape_id"]): shape for shape in text_shapes}
-                    template_state_id = abs(hash((template_bytes, st.session_state.get("current_excel_sheet") or "data")))
-                    drag_target_key = f"drag_target_shape_{template_state_id}_{template_body_layout_index}"
                     if st.session_state.get(shape_selection_key) not in shape_ids:
                         st.session_state[shape_selection_key] = shape_ids[0]
-                    selected_preview_shape_id = st.session_state.get(shape_selection_key)
-                    selected_preview_shape = next(
-                        (shape for shape in text_shapes if int(shape["shape_id"]) == selected_preview_shape_id),
-                        None,
-                    )
+                    selected_preview_shape_id = int(st.session_state[shape_selection_key])
+                    selected_preview_shape = shape_by_id.get(selected_preview_shape_id)
                     selected_preview_index = int(selected_preview_shape["index"]) if selected_preview_shape else None
+
+                    slide_w = int(text_shapes[0].get("slide_width") or 0)
+                    slide_h = int(text_shapes[0].get("slide_height") or 0)
+                    picker_width = SHAPE_PICKER_WIDTH
+                    picker_height = (
+                        max(120, int(round(picker_width * slide_h / slide_w)))
+                        if slide_w > 0 and slide_h > 0
+                        else SHAPE_PICKER_HEIGHT
+                    )
+
                     click_preview_col, mapping_col = st.columns([2, 3], gap="medium")
                     with click_preview_col:
-                        st.markdown('<div class="mapping-pane-label">Slide canvas</div>', unsafe_allow_html=True)
-                        st.markdown('<div class="mapping-pane-copy">Click a highlighted text region to select the shape you want to configure.</div>', unsafe_allow_html=True)
+                        st.markdown('<div class="mapping-pane-label">Khung slide mẫu</div>', unsafe_allow_html=True)
+                        st.markdown('<div class="mapping-pane-copy">Nhấn trực tiếp vào vùng văn bản nổi bật để chọn vùng cần gán cột.</div>', unsafe_allow_html=True)
                         slide_detail_bytes = _cached_template_slide_detail(
+                            template_digest,
                             template_bytes,
                             int(template_body_layout_index),
                             highlight_index=selected_preview_index,
+                            width=640,
+                            height=max(120, int(round(640 * slide_h / slide_w))) if slide_w > 0 and slide_h > 0 else 360,
                         )
                         if slide_detail_bytes:
                             try:
@@ -812,28 +1073,38 @@ if df is not None:
                                 st.warning("Chưa cài streamlit-image-coordinates. Chạy: pip install -r requirements.txt")
                                 st.image(slide_detail_bytes, width="stretch")
                             else:
-                                slide_image = Image.open(io.BytesIO(slide_detail_bytes)).convert("RGB").resize((SHAPE_PICKER_WIDTH, SHAPE_PICKER_HEIGHT))
+                                slide_image = Image.open(io.BytesIO(slide_detail_bytes)).convert("RGB").resize((picker_width, picker_height))
                                 click = streamlit_image_coordinates(
                                     slide_image,
-                                    width=SHAPE_PICKER_WIDTH,
-                                    height=SHAPE_PICKER_HEIGHT,
+                                    width=picker_width,
+                                    height=picker_height,
                                     use_column_width="always",
                                     cursor="crosshair",
-                                    key=f"template_slide_click_{hash(template_bytes)}_{sheet_state_id}_{template_body_layout_index}",
+                                    key=f"template_slide_click_{state_scope}",
                                 )
                                 if click and click.get("x") is not None and click.get("y") is not None:
-                                    rendered_width = int(click.get("width") or SHAPE_PICKER_WIDTH)
-                                    rendered_height = int(click.get("height") or SHAPE_PICKER_HEIGHT)
-                                    source_x = int(round(int(click["x"]) * SHAPE_PICKER_WIDTH / rendered_width))
-                                    source_y = int(round(int(click["y"]) * SHAPE_PICKER_HEIGHT / rendered_height))
+                                    rendered_width = int(click.get("width") or picker_width)
+                                    rendered_height = int(click.get("height") or picker_height)
+                                    source_x = int(round(int(click["x"]) * picker_width / max(rendered_width, 1)))
+                                    source_y = int(round(int(click["y"]) * picker_height / max(rendered_height, 1)))
                                     click_coordinates = (source_x, source_y)
                                     click_state_key = f"{shape_selection_key}_click"
                                     click_event_id = click.get("unix_time", click_coordinates)
                                     if st.session_state.get(click_state_key) != click_event_id:
                                         st.session_state[click_state_key] = click_event_id
-                                        selected_shape = _shape_at_preview_coordinates(text_shapes, click_coordinates[0], click_coordinates[1], preview_width=SHAPE_PICKER_WIDTH, preview_height=SHAPE_PICKER_HEIGHT)
-                                        if selected_shape:
-                                            st.session_state[shape_selection_key] = int(selected_shape["shape_id"])
+                                        clicked_shape = _shape_at_preview_coordinates(
+                                            text_shapes,
+                                            click_coordinates[0],
+                                            click_coordinates[1],
+                                            preview_width=picker_width,
+                                            preview_height=picker_height,
+                                        )
+                                        if clicked_shape:
+                                            clicked_id = int(clicked_shape["shape_id"])
+                                            if clicked_id != st.session_state.get(shape_selection_key):
+                                                st.session_state[shape_selection_key] = clicked_id
+                                                st.session_state[drag_target_key] = clicked_id
+                                                st.rerun()
                         else:
                             st.info("Không render được ảnh slide mẫu.")
 
@@ -842,18 +1113,18 @@ if df is not None:
                             key=lambda shape: (int(shape.get("top", 0)), int(shape.get("left", 0))),
                         )
                         with st.container(key="canvas-shape-selector"):
-                            st.markdown('<div class="mapping-pane-label">Shape navigator</div>', unsafe_allow_html=True)
+                            st.markdown('<div class="mapping-pane-label">Điều hướng vùng văn bản</div>', unsafe_allow_html=True)
                             st.caption("Chọn trực tiếp vùng trên slide hoặc dùng nút tương ứng bên dưới.")
                             shape_button_cols = st.columns(3)
                             for shape_position, shape in enumerate(positioned_shapes):
                                 button_shape_id = int(shape["shape_id"])
                                 button_shape_index = int(shape["index"])
                                 button_text = str(shape.get("text", "")).replace("\n", " / ").strip()
-                                button_text = button_text[:28] or "Empty text region"
+                                button_text = button_text[:28] or "Vùng văn bản trống"
                                 with shape_button_cols[shape_position % 3]:
                                     if st.button(
-                                        f"Shape {button_shape_index}\n{button_text}",
-                                        key=f"canvas_shape_select_{hash(template_bytes)}_{sheet_state_id}_{template_body_layout_index}_{button_shape_id}",
+                                        f"Vùng {button_shape_index}\n{button_text}",
+                                        key=f"canvas_shape_select_{state_scope}_{button_shape_id}",
                                         type="primary" if button_shape_id == st.session_state.get(shape_selection_key) else "secondary",
                                         width="stretch",
                                     ):
@@ -861,123 +1132,256 @@ if df is not None:
                                         st.session_state[drag_target_key] = button_shape_id
                                         st.rerun()
                     with mapping_col:
-                        st.markdown('<div class="mapping-pane-label">Field assignment</div>', unsafe_allow_html=True)
-                        st.markdown('<div class="mapping-pane-copy">The selected shape is shown below. Drag fields into it or switch to manual selection.</div>', unsafe_allow_html=True)
+                        st.markdown('<div class="mapping-pane-label">Gán cột dữ liệu</div>', unsafe_allow_html=True)
+                        st.markdown('<div class="mapping-pane-copy">Kéo thả cột vào vùng đang chọn hoặc chuyển sang chọn thủ công. Thay đổi được đồng bộ giữa hai chế độ.</div>', unsafe_allow_html=True)
                         mapping_source_columns = list(df.columns)
-                        column_options = [f"{col}.{row_number}" for row_number in range(1, int(template_group_rows_per_slide) + 1) for col in mapping_source_columns] if template_group_rows_per_slide > 1 else mapping_source_columns
-                        st.caption(f"{len(mapping_source_columns)} cột Excel × {int(template_group_rows_per_slide)} dòng/slide = {len(column_options)} mục có thể gán.")
-                        mapping_mode = st.radio("Cách gán cột vào vùng văn bản", ["Kéo thả cột", "Chọn cột thủ công"], index=0, horizontal=True)
-                        shape_by_id = {int(shape["shape_id"]): shape for shape in text_shapes}
-                        template_state_id = abs(hash((template_bytes, st.session_state.get("current_excel_sheet") or "data")))
-                        drag_target_key = f"drag_target_shape_{template_state_id}_{template_body_layout_index}"
+                        column_options = (
+                            [f"{col}.{row_number}" for row_number in range(1, int(template_group_rows_per_slide) + 1) for col in mapping_source_columns]
+                            if template_group_rows_per_slide > 1
+                            else mapping_source_columns
+                        )
+                        st.caption(f"{len(mapping_source_columns)} cột dữ liệu × {int(template_group_rows_per_slide)} dòng/slide = {len(column_options)} mục có thể gán.")
+                        mode_col, reset_col = st.columns([3, 1], vertical_alignment="bottom")
+                        with mode_col:
+                            mapping_mode = st.radio("Cách gán cột vào vùng văn bản", ["Kéo thả cột", "Chọn cột thủ công"], index=0, horizontal=True)
+                        with reset_col:
+                            if st.button("Xóa ánh xạ", icon=":material/restart_alt:", width="stretch", key=f"reset_mapping_{state_scope}"):
+                                st.session_state[canonical_mapping_key] = {}
+                                st.session_state[canonical_font_size_key] = {}
+                                st.session_state[mapping_revision_key] = int(st.session_state.get(mapping_revision_key, 0)) + 1
+                                st.rerun()
+
+                        if st.session_state.get(mode_tracker_key) != mapping_mode:
+                            st.session_state[mode_tracker_key] = mapping_mode
+                            st.session_state[mapping_revision_key] = int(st.session_state.get(mapping_revision_key, 0)) + 1
+
+                        revision = int(st.session_state.get(mapping_revision_key, 0))
+
                         if st.session_state.get(shape_selection_key) in shape_by_id:
                             st.session_state[drag_target_key] = int(st.session_state[shape_selection_key])
                         elif st.session_state.get(drag_target_key) not in shape_by_id:
                             st.session_state[drag_target_key] = shape_ids[0]
                         selected_shape_id = st.selectbox(
-                            "Selected shape (click the canvas to change)",
+                            "Vùng đang chọn (nhấn vào khung slide để đổi nhanh)",
                             shape_ids,
-                            format_func=lambda shape_id: f"Shape {int(shape_by_id[shape_id]['index'])}: {str(shape_by_id[shape_id].get('text', '')).replace(chr(10), ' / ')[:60] or '(rỗng)'}",
+                            format_func=lambda shape_id: f"Vùng {int(shape_by_id[shape_id]['index'])}: {str(shape_by_id[shape_id].get('text', '')).replace(chr(10), ' / ')[:60] or '(rỗng)'}",
                             key=drag_target_key,
                         )
                         st.session_state[shape_selection_key] = selected_shape_id
                         selected_shape = shape_by_id[selected_shape_id]
                         st.markdown(
                             '<div class="selected-shape-summary">'
-                            '<span class="selected-shape-label">Selected shape</span>'
-                            f'<strong>Shape {int(selected_shape["index"])}</strong>'
-                            f'<span class="selected-shape-sample">{str(selected_shape.get("text", "")).replace(chr(10), " / ")[:70] or "Empty text region"}</span>'
+                            '<span class="selected-shape-label">Vùng đang chọn</span>'
+                            f'<strong>Vùng {int(selected_shape["index"])}</strong>'
+                            f'<span class="selected-shape-sample">{str(selected_shape.get("text", "")).replace(chr(10), " / ")[:70] or "Vùng văn bản trống"}</span>'
                             '</div>',
                             unsafe_allow_html=True,
                         )
-                        mapped: dict[int, list[str]] = {}
-                        font_sizes: dict[int, float] = {}
+
+                        persisted_mapping = st.session_state.get(canonical_mapping_key, {})
+                        mapped: dict[int, list[str]] = {
+                            int(sid): [col for col in cols if col in column_options]
+                            for sid, cols in persisted_mapping.items()
+                            if int(sid) in shape_by_id
+                        }
+                        mapped = {sid: cols for sid, cols in mapped.items() if cols}
+
                         if mapping_mode == "Chọn cột thủ công":
-                            for shape in text_shapes:
-                                shape_id = int(shape["shape_id"])
-                                shape_map_key = f"shape_map_{sheet_state_id}_{template_body_layout_index}_{shape_id}"
-                                current = st.session_state.get(shape_map_key, [])
-                                if not isinstance(current, list):
-                                    current = []
-                                current = [column for column in current if column in column_options]
-                                if shape_id == selected_shape_id:
-                                    selected = st.multiselect("Cột Excel cho shape đang chọn", column_options, default=current, key=shape_map_key)
-                                else:
-                                    selected = current
-                                if selected:
-                                    mapped[shape_id] = selected
-                                size_key = f"shape_font_size_{sheet_state_id}_{template_body_layout_index}_{shape_id}"
-                                size_value = st.session_state.get(size_key, 0.0)
-                                if shape_id == selected_shape_id:
-                                    size_value = st.number_input("Font size override", min_value=0.0, max_value=120.0, value=float(size_value or 0.0), step=1.0, key=size_key, help="0 = giữ nguyên size font của template")
-                                if size_value and float(size_value) > 0:
-                                    font_sizes[shape_id] = float(size_value)
+                            manual_widget_key = f"manual_shape_map_{state_scope}_{int(template_group_rows_per_slide)}_{revision}_{selected_shape_id}"
+                            st.session_state.setdefault(manual_widget_key, list(mapped.get(selected_shape_id, [])))
+                            selected_manual_cols = st.multiselect(
+                                "Cột dữ liệu cho vùng đang chọn",
+                                column_options,
+                                key=manual_widget_key,
+                            )
+                            if selected_manual_cols:
+                                mapped[selected_shape_id] = list(selected_manual_cols)
+                            else:
+                                mapped.pop(selected_shape_id, None)
+                            st.session_state[canonical_mapping_key] = mapped
                         else:
                             try:
                                 from streamlit_sortables import sort_items
                             except ImportError:
                                 st.warning("Chưa cài streamlit-sortables. Chạy: pip install streamlit-sortables")
                             else:
-                                drag_mapping_key = f"drag_shape_mapping_{template_state_id}_{template_body_layout_index}"
-                                persisted_mapping = st.session_state.get(drag_mapping_key, {})
-                                mapped = {shape_id: [column for column in columns if column in column_options] for shape_id, columns in persisted_mapping.items() if shape_id in shape_by_id}
                                 selected_cols = mapped.get(selected_shape_id, [])
-                                used_by_other_shapes = {column for shape_id, columns in mapped.items() if shape_id != selected_shape_id for column in columns}
-                                unused_columns = [column for column in column_options if column not in used_by_other_shapes and column not in selected_cols]
+                                used_by_other_shapes = {
+                                    column
+                                    for shape_id, columns in mapped.items()
+                                    if shape_id != selected_shape_id
+                                    for column in columns
+                                }
+                                unused_columns = [
+                                    column
+                                    for column in column_options
+                                    if column not in used_by_other_shapes and column not in selected_cols
+                                ]
                                 drag_style = ".sortable-component.vertical { display: grid !important; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important; gap: 12px; width: 100%; } .sortable-component.vertical .sortable-container { min-width: 0; width: 100%; border: 1px solid #3c4753; border-radius: 6px; overflow: hidden; background: #232a31; } .sortable-container-header { font-weight: 700; font-size: 13px; padding: 10px 12px; color: #eef1f7; background: #2d3540; border-bottom: 1px solid #3c4753; } .sortable-container-body { min-height: 220px; max-height: 390px; overflow-y: auto; padding: 8px; background: #1b2126; } .sortable-item, .sortable-item:hover { border: 1px solid #454f5c; border-radius: 4px; margin: 4px 0; padding: 9px 10px; color: #eef1f7; background: #2f3742; font-size: 13px; }"
-                                sorted_containers = sort_items([{"header": f"Cột Excel chưa được gán ({len(unused_columns)})", "items": unused_columns}, {"header": f"Shape {int(selected_shape['index'])} ({len(selected_cols)} cột đã gán)", "items": selected_cols}], multi_containers=True, direction="vertical", custom_style=drag_style, key=f"drag_drop_{template_state_id}_{template_body_layout_index}_{int(template_group_rows_per_slide)}_{selected_shape_id}")
-                                drag_mapped = {shape_id: columns for shape_id, columns in mapped.items() if shape_id != selected_shape_id}
+                                sorted_containers = sort_items(
+                                    [
+                                        {"header": f"Cột chưa được gán ({len(unused_columns)})", "items": unused_columns},
+                                        {"header": f"Vùng {int(selected_shape['index'])} ({len(selected_cols)} cột đã gán)", "items": selected_cols},
+                                    ],
+                                    multi_containers=True,
+                                    direction="vertical",
+                                    custom_style=drag_style,
+                                    key=f"drag_drop_{state_scope}_{int(template_group_rows_per_slide)}_{revision}_{selected_shape_id}",
+                                )
+                                drag_mapped = {
+                                    shape_id: columns
+                                    for shape_id, columns in mapped.items()
+                                    if shape_id != selected_shape_id
+                                }
                                 selected_items = list(sorted_containers[1].get("items") or [])
                                 if selected_items:
                                     drag_mapped[selected_shape_id] = selected_items
-                                st.session_state[drag_mapping_key] = drag_mapped
+                                st.session_state[canonical_mapping_key] = drag_mapped
                                 mapped = drag_mapped
+
+                        persisted_font_sizes: dict[int, float] = {
+                            int(sid): float(size)
+                            for sid, size in st.session_state.get(canonical_font_size_key, {}).items()
+                            if int(sid) in shape_by_id and float(size) > 0
+                        }
+                        size_widget_key = f"shape_font_size_{state_scope}_{revision}_{selected_shape_id}"
+                        st.session_state.setdefault(size_widget_key, float(persisted_font_sizes.get(selected_shape_id, 0.0)))
+                        selected_size_value = st.number_input(
+                            "Cỡ chữ riêng cho vùng đang chọn (pt)",
+                            min_value=0.0,
+                            max_value=120.0,
+                            step=1.0,
+                            key=size_widget_key,
+                            help="Để 0 để giữ nguyên cỡ chữ gốc của template.",
+                        )
+                        if float(selected_size_value) > 0:
+                            persisted_font_sizes[selected_shape_id] = float(selected_size_value)
+                        else:
+                            persisted_font_sizes.pop(selected_shape_id, None)
+                        st.session_state[canonical_font_size_key] = persisted_font_sizes
+
                         mapping_overview = []
                         for shape in sorted(text_shapes, key=lambda item: (int(item["top"]), int(item["left"]))):
                             shape_id = int(shape["shape_id"])
                             mapped_columns = mapped.get(shape_id, [])
-                            mapping_overview.append({"Shape": f"Shape {int(shape['index'])}", "Nội dung mẫu": str(shape.get("text", "")).replace("\n", " / ")[:80] or "(rỗng)", "Cột Excel được gán": ", ".join(mapped_columns) if mapped_columns else "Chưa gán"})
+                            override_pt = persisted_font_sizes.get(shape_id)
+                            mapping_overview.append(
+                                {
+                                    "Vùng": f"Vùng {int(shape['index'])}",
+                                    "Nội dung mẫu": str(shape.get("text", "")).replace("\n", " / ")[:80] or "(rỗng)",
+                                    "Cột dữ liệu được gán": ", ".join(mapped_columns) if mapped_columns else "Chưa gán",
+                                    "Cỡ chữ": f"{override_pt:g} pt" if override_pt else "Mặc định",
+                                }
+                            )
                         template_shape_column_map = mapped or None
-                        template_shape_font_size_map = font_sizes or None
-                        reveal_template_shapes = st.checkbox("Hiệu ứng xuất hiện lần lượt các vùng văn bản đã gán (chỉ dùng khi slide mẫu có animation).", value=False, disabled=not bool(template_shape_column_map))
-                    st.markdown("#### Overview of assigned columns")
+                        template_shape_font_size_map = persisted_font_sizes or None
+                        reveal_template_shapes = st.checkbox(
+                            "Hiệu ứng xuất hiện lần lượt các vùng văn bản đã gán (chỉ áp dụng khi slide mẫu chưa có animation).",
+                            value=False,
+                            disabled=not bool(template_shape_column_map),
+                        )
+                    st.markdown("#### Tổng quan các cột đã gán")
                     overview_df = pd.DataFrame(mapping_overview)
                     if not overview_df.empty:
-                        st.dataframe(overview_df.style.apply(lambda row: ["background-color: rgba(154, 167, 255, .14); color: #e2e6ea;" if row["Cột Excel được gán"] != "Chưa gán" else "color: #9aa3aa;" for _ in row], axis=1), width="stretch", hide_index=True)
+                        st.dataframe(
+                            overview_df.style.apply(
+                                lambda row: [
+                                    "background-color: rgba(154, 167, 255, .14); color: #e2e6ea;"
+                                    if row["Cột dữ liệu được gán"] != "Chưa gán"
+                                    else "color: #9aa3aa;"
+                                    for _ in row
+                                ],
+                                axis=1,
+                            ),
+                            width="stretch",
+                            hide_index=True,
+                        )
                 else:
-                    st.info("Body template slide không có text shape để map.")
+                    st.info("Slide nội dung mẫu không có vùng văn bản nào để ánh xạ.")
         else:
             text_shapes = []
-            st.info("Chưa chọn template. Bạn vẫn có thể tạo deck bằng style generator nội bộ.")
+            st.info("Chưa chọn template. Bạn vẫn có thể tạo bộ slide bằng giao diện generator nội bộ.")
 
     # Rendered full-width below both columns so it never gets stranded under
     # the sticky header when the canvas column is shorter than the config rail.
     with st.container(border=True, key="export-footer"):
         st.markdown("### Xuất bản trình chiếu")
-        export_state = "ready" if (content_cols or template_shape_column_map) else "needs content"
+        is_export_ready = bool(content_cols or template_shape_column_map)
+        export_state_label = "Sẵn sàng" if is_export_ready else "Cần chọn nội dung"
+        st.session_state.setdefault(
+            "output_file_name",
+            _suggest_dated_output_name(st.session_state.get("uploaded_source_name") or "slides", "pptx"),
+        )
         output_name = st.text_input(
             "Tên file tải xuống (.pptx)",
-            value=f"slides_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pptx",
             key="output_file_name",
             help="Tên này được dùng cho file PowerPoint sau khi tạo.",
         )
         download_name = (output_name or "slides.pptx").strip()
         if not download_name.lower().endswith(".pptx"):
             download_name = f"{download_name}.pptx"
-        has_batch = source == "Excel" and st.session_state.excel_bytes and len(st.session_state.excel_sheets) > 1
+        has_batch = (
+            source == "Excel / CSV"
+            and bool(st.session_state.excel_bytes)
+            and len(st.session_state.excel_sheets) > 1
+        )
         export_cols = st.columns([1, 2, 2, 2] if has_batch else [1, 2, 2])
         with export_cols[0]:
-            st.markdown(f'<span class="status-chip {"active" if export_state == "ready" else ""}">{export_state}</span>', unsafe_allow_html=True)
+            st.markdown(f'<span class="status-chip {"active" if is_export_ready else ""}">{export_state_label}</span>', unsafe_allow_html=True)
         if has_batch:
+            st.session_state.setdefault(
+                "batch_zip_file_name",
+                _suggest_dated_output_name(st.session_state.get("uploaded_source_name") or "slides_batch", "zip"),
+            )
             with export_cols[1]:
-                zip_name = st.text_input("Tên file ZIP", value=f"slides_batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip")
+                zip_name = st.text_input("Tên file ZIP", key="batch_zip_file_name")
             with export_cols[2]:
-                batch_clicked = st.button("Generate ZIP from all sheets", icon=":material/archive:", disabled=export_state != "ready")
+                batch_clicked = st.button(
+                    "Tạo ZIP từ tất cả sheet",
+                    icon=":material/archive:",
+                    disabled=not is_export_ready,
+                )
             if batch_clicked:
                 try:
-                    zip_bytes = _batch_export_zip(st.session_state.excel_bytes, base_title=deck_title.strip() or "Generated Deck", theme_name=theme_name, layout_mode=layout_mode, background_style=background_style, template_pptx_bytes=template_bytes, template_cover_layout_index=int(template_cover_layout_index), template_body_layout_index=int(template_body_layout_index), template_shape_column_map=template_shape_column_map, template_shape_value_separator=template_shape_value_separator, template_shape_font_size_map=template_shape_font_size_map, template_text_font_name=template_text_font_name, template_group_rows_per_slide=int(template_group_rows_per_slide), auto_advance_seconds=auto_advance_value, reveal_template_shapes=reveal_template_shapes, logo_image_bytes=logo_image_bytes, logo_position=logo_position, logo_width_inches=float(logo_width_inches), max_slides=(0 if max_slides_value is None else max_slides_value))
-                    st.success("Đã tạo ZIP thành công.")
-                    st.download_button("Tải file ZIP", data=zip_bytes, file_name=zip_name if zip_name.lower().endswith(".zip") else f"{zip_name}.zip", mime="application/zip")
+                    batch_progress = st.progress(0.0, text="Đang xử lý song song các sheet...")
+
+                    def _on_sheet_done(done_count: int, total_count: int, sheet_name: str) -> None:
+                        batch_progress.progress(
+                            done_count / max(total_count, 1),
+                            text=f"Đã xử lý {done_count}/{total_count} sheet ({sheet_name})",
+                        )
+
+                    zip_bytes = _batch_export_zip(
+                        st.session_state.excel_bytes,
+                        base_title=deck_title.strip() or "Generated Deck",
+                        theme_name=theme_name,
+                        layout_mode=layout_mode,
+                        background_style=background_style,
+                        template_pptx_bytes=template_bytes,
+                        template_cover_layout_index=int(template_cover_layout_index),
+                        template_body_layout_index=int(template_body_layout_index),
+                        template_shape_column_map=template_shape_column_map,
+                        template_shape_value_separator=template_shape_value_separator,
+                        template_shape_font_size_map=template_shape_font_size_map,
+                        template_text_font_name=template_text_font_name,
+                        template_group_rows_per_slide=int(template_group_rows_per_slide),
+                        auto_advance_seconds=auto_advance_value,
+                        reveal_template_shapes=reveal_template_shapes,
+                        logo_image_bytes=logo_image_bytes,
+                        logo_position=logo_position,
+                        logo_width_inches=float(logo_width_inches),
+                        max_slides=max_slides_value,
+                        progress_callback=_on_sheet_done,
+                    )
+                    batch_progress.empty()
+                    st.success("Đã tạo file ZIP thành công.")
+                    st.download_button(
+                        "Tải file ZIP",
+                        data=zip_bytes,
+                        file_name=zip_name if zip_name.lower().endswith(".zip") else f"{zip_name}.zip",
+                        mime="application/zip",
+                        icon=":material/download:",
+                    )
                 except Exception as ex:
                     st.error(f"Lỗi khi tạo ZIP: {ex}")
                     st.exception(ex)
@@ -985,42 +1389,68 @@ if df is not None:
         else:
             generate_col = export_cols[2]
         with generate_col:
-            generate_clicked = st.button("Tạo file PowerPoint", type="primary", disabled=export_state != "ready", icon=":material/rocket_launch:")
+            generate_clicked = st.button("Tạo file PowerPoint", type="primary", disabled=not is_export_ready, icon=":material/rocket_launch:")
         if generate_clicked:
             if not content_cols and not template_shape_column_map:
-                st.error("Cần chọn ít nhất 1 cột nội dung hoặc map ít nhất 1 text shape.")
+                st.error("Cần chọn ít nhất 1 cột nội dung hoặc ánh xạ ít nhất 1 vùng văn bản.")
             elif title_col not in df.columns:
                 st.error("Cột tiêu đề không tồn tại trong dữ liệu.")
             else:
                 try:
-                    options = _make_deck_options(deck_title=deck_title.strip() or "Generated Deck", slide_title_column=title_col, slide_content_columns=content_cols, subtitle_column=None if subtitle_selected == "(Không dùng)" else subtitle_selected, theme_name=theme_name, layout_mode=layout_mode, background_style=background_style, template_pptx_bytes=template_bytes, template_cover_layout_index=int(template_cover_layout_index), template_body_layout_index=int(template_body_layout_index), template_shape_column_map=template_shape_column_map, template_shape_value_separator=template_shape_value_separator, template_shape_font_size_map=template_shape_font_size_map, template_text_font_name=template_text_font_name, template_group_rows_per_slide=int(template_group_rows_per_slide), auto_advance_seconds=auto_advance_value, reveal_template_shapes=reveal_template_shapes, logo_image_bytes=logo_image_bytes, logo_position=logo_position, logo_width_inches=float(logo_width_inches), max_slides=max_slides_value)
-                    pptx_bytes = create_pptx_bytes(df, options)
+                    with st.spinner("Đang tạo bài trình chiếu PowerPoint..."):
+                        options = _make_deck_options(
+                            deck_title=deck_title.strip() or "Generated Deck",
+                            slide_title_column=title_col,
+                            slide_content_columns=content_cols,
+                            subtitle_column=None if subtitle_selected == "(Không dùng)" else subtitle_selected,
+                            theme_name=theme_name,
+                            layout_mode=layout_mode,
+                            background_style=background_style,
+                            template_pptx_bytes=template_bytes,
+                            template_cover_layout_index=int(template_cover_layout_index),
+                            template_body_layout_index=int(template_body_layout_index),
+                            template_shape_column_map=template_shape_column_map,
+                            template_shape_value_separator=template_shape_value_separator,
+                            template_shape_font_size_map=template_shape_font_size_map,
+                            template_text_font_name=template_text_font_name,
+                            template_group_rows_per_slide=int(template_group_rows_per_slide),
+                            auto_advance_seconds=auto_advance_value,
+                            reveal_template_shapes=reveal_template_shapes,
+                            logo_image_bytes=logo_image_bytes,
+                            logo_position=logo_position,
+                            logo_width_inches=float(logo_width_inches),
+                            max_slides=max_slides_value,
+                        )
+                        pptx_bytes = create_pptx_bytes(df, options)
                     st.session_state.generated_pptx = pptx_bytes
+                    st.session_state.generated_pptx_digest = _bytes_digest(pptx_bytes)
                     st.session_state.generated_output_name = download_name
                     st.session_state.slideshow_index = 0
-                    st.success("Đã tạo file PowerPoint thành công.")
-                    st.download_button("Tải file .pptx", data=pptx_bytes, file_name=download_name, mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+                    st.success("Đã tạo file PowerPoint thành công. Bạn có thể tải xuống hoặc xem trước bên dưới.")
                 except Exception as ex:
                     st.error(f"Lỗi khi tạo PPTX: {ex}")
                     st.exception(ex)
-    if st.session_state.generated_pptx:
+
+    @st.fragment
+    def _render_generated_preview(pptx_digest: str, pptx_bytes: bytes, file_name: str) -> None:
         with st.container(border=True, key="generated-preview-panel"):
             st.markdown("### Xem trước bản trình chiếu")
-            st.caption("Review the rendered slides before sharing the file.")
+            st.caption("Kiểm tra lại các slide đã tạo trước khi tải xuống và chia sẻ.")
             st.download_button(
-                "Tải lại file .pptx",
-                data=st.session_state.generated_pptx,
-                file_name=download_name,
+                "Tải file .pptx",
+                data=pptx_bytes,
+                file_name=file_name,
                 mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                type="primary",
+                icon=":material/download:",
             )
-            previews = _cached_generated_slide_previews(st.session_state.generated_pptx)
-            if previews:
-                total_preview_slides = len(previews)
+            total_preview_slides = _cached_generated_slide_count(pptx_digest, pptx_bytes)
+            if total_preview_slides:
                 st.session_state.slideshow_index = min(st.session_state.slideshow_index, total_preview_slides - 1)
                 current = st.session_state.slideshow_index
                 prev_col, page_col, next_col = st.columns([1, 2, 1])
                 with prev_col:
-                    if st.button("Slide trước", disabled=current <= 0):
+                    if st.button("Slide trước", disabled=current <= 0, icon=":material/chevron_left:"):
                         st.session_state.slideshow_index = max(0, current - 1)
                         st.rerun()
                 with page_col:
@@ -1029,13 +1459,22 @@ if df is not None:
                         st.session_state.slideshow_index = selected_slide - 1
                         st.rerun()
                 with next_col:
-                    if st.button("Slide tiếp", disabled=current >= total_preview_slides - 1):
+                    if st.button("Slide tiếp", disabled=current >= total_preview_slides - 1, icon=":material/chevron_right:"):
                         st.session_state.slideshow_index = min(total_preview_slides - 1, current + 1)
                         st.rerun()
-                st.image(previews[st.session_state.slideshow_index], caption=f"Slide {st.session_state.slideshow_index + 1}/{total_preview_slides}", width="stretch")
+                preview = _cached_generated_slide_preview(
+                    pptx_digest,
+                    pptx_bytes,
+                    st.session_state.slideshow_index,
+                )
+                st.image(preview, caption=f"Slide {st.session_state.slideshow_index + 1}/{total_preview_slides}", width="stretch")
+
+    if st.session_state.generated_pptx:
+        pptx_digest = st.session_state.get("generated_pptx_digest") or _bytes_digest(st.session_state.generated_pptx)
+        _render_generated_preview(pptx_digest, st.session_state.generated_pptx, download_name)
     active_step = 3 if st.session_state.generated_pptx else 2 if template_shape_column_map else 1 if template_bytes else 0
     complete_through = 3 if st.session_state.generated_pptx else 2 if template_shape_column_map else 1 if template_bytes else 0
     _render_progress_header(active_step=active_step, complete_through=complete_through, target=progress_slot)
 else:
     _render_progress_header(active_step=0, complete_through=0, target=progress_slot)
-    st.info("Hãy tải file Excel hoặc nhập Google Sheets để bắt đầu.")
+    st.info("Hãy tải file Excel/CSV hoặc nhập Google Sheets để bắt đầu.")
